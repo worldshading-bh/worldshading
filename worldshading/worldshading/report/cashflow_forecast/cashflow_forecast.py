@@ -437,7 +437,7 @@ def render_forecast(source, filters, start, end, accounts, extra):
         sales_comparison=getattr(source,'sales_comparison',None),
         vat_reconciliation=getattr(source,'vat_reconciliation',[]),
         vat_ledger_balance=str(getattr(source,'vat_ledger_balance',0)),
-        payroll_policy='ledger-v1', payroll_reconciliation=getattr(source,'payroll_reconciliation',None),
+        payroll_policy='ledger-v3', payroll_reconciliation=getattr(source,'payroll_reconciliation',None),
         payroll_loan_names=getattr(source,'payroll_loan_names',[]),
         bank_loan_names=getattr(source,'bank_loan_names',[]),
         bank_loan_payment_names=getattr(source,'bank_loan_payment_names',[]),

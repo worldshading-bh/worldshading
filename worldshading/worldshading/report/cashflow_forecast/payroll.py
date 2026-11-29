@@ -46,6 +46,33 @@ def payable_lots(rows):
     return list(lots),money(advance)
 
 
+def reconcile_runs(rows, accrual_runs, forecast_runs=()):
+    """Apply explicit posted payments to their own run, then reconcile legacy GL movements."""
+    posted = defaultdict(lambda: money(0))
+    unallocated = []
+    accruals = []
+    matchable_runs = set(accrual_runs.values()).union(forecast_runs)
+    for row in rows:
+        run = accrual_runs.get(row['name'])
+        change = money(row.get('credit')) - money(row.get('debit'))
+        if run and change > 0:
+            accruals.append((run, row, change))
+            continue
+        for run, amount in sorted(row.get('payroll_payments', {}).items()):
+            if run not in matchable_runs:
+                continue
+            used = min(max(-change, money(0)), money(amount))
+            posted[run] += used
+            change += used
+        unallocated.append(dict(row, credit=max(change, money(0)), debit=max(-change, money(0))))
+    for run, row, amount in sorted(accruals, key=lambda item: (as_date(item[1]['date']), item[1]['name'])):
+        used = min(posted[run], amount)
+        posted[run] -= used
+        unallocated.append(dict(row, credit=amount-used, debit=money(0)))
+    lots, advance = payable_lots(unallocated)
+    return lots, advance, posted
+
+
 class Payroll(object):
     def __init__(self,source):
         self.s=source
@@ -61,11 +88,44 @@ class Payroll(object):
         if not account:frappe.throw('Set the company Payroll Payable account before forecasting payroll.')
         doc=frappe.get_doc('Account',account);doc.check_permission('read')
         if doc.company!=s.company or doc.is_group:frappe.throw('Payroll Payable account company/group mismatch.')
-        return frappe.db.sql('''select posting_date date,voucher_type doctype,voucher_no name,
+        rows = frappe.db.sql('''select posting_date date,voucher_type doctype,voucher_no name,
             sum(debit) debit,sum(credit) credit from `tabGL Entry`
             where company=%s and account=%s and posting_date<=%s
             group by posting_date,voucher_type,voucher_no order by posting_date,voucher_no''',
             (s.company,account,s.start),as_dict=1)
+        # Read the explicit references from the posted vouchers behind the GL debits.
+        # The GL controls the amount and cutoff. Journal child rows supply the run.
+        references = frappe.db.sql('''select j.name, a.reference_name run,
+            sum(a.debit-a.credit) amount
+            from `tabJournal Entry Account` a join `tabJournal Entry` j on j.name=a.parent
+            where j.company=%s and j.docstatus=1 and j.posting_date<=%s and a.account=%s
+              and a.reference_type='Payroll Entry' and ifnull(a.reference_name,'')!=''
+              and exists (select 1 from `tabGL Entry` g join `tabAccount` b on b.name=g.account
+                          where g.voucher_type='Journal Entry' and g.voucher_no=j.name
+                            and g.company=j.company and g.credit>g.debit and b.account_type in ('Bank','Cash'))
+            group by j.name,a.reference_name having sum(a.debit-a.credit)>0''',
+            (s.company,s.start,account),as_dict=1)
+        payments = defaultdict(dict)
+        for ref in references:
+            payments[ref.name][ref.run] = ref.amount
+        for row in rows:
+            if row['doctype'] == 'Journal Entry' and row['name'] in payments:
+                row['payroll_payments'] = payments[row['name']]
+        return rows
+
+    def reserve_run(self, run, amount):
+        journals = self.s.journals()
+        pending = journals.reserve('Payroll Entry', run, amount)
+        return pending + journals.reserve_future_payroll(run, max(amount-pending, money(0)))
+
+    def payroll_runs(self):
+        s = self.s
+        first = s.start.replace(day=1)
+        runs = defaultdict(set)
+        for run in s.documents('Payroll Entry', {'docstatus': ['<', 2], 'end_date': ['between', [first, s.end]]}):
+            if run.get('end_date'):
+                runs[salary_period(run)].add(run.name)
+        return {period: next(iter(names)) for period, names in runs.items() if len(names)==1}
 
     def collect(self):
         s=self.s
@@ -76,21 +136,43 @@ class Payroll(object):
         rows=self.booked_rows()
         booked={row['name'] for row in rows if row['doctype']=='Journal Entry' and money(row['credit'])>money(row['debit'])}
         linked_periods=defaultdict(set)
+        linked_runs=defaultdict(set)
         for slip in slips:
-            if slip.get('journal_entry') in booked:linked_periods[slip.journal_entry].add(salary_period(slip))
-        lots,advance=payable_lots(rows)
+            if slip.get('journal_entry') in booked:
+                linked_periods[slip.journal_entry].add(salary_period(slip))
+                if slip.get('payroll_entry'):
+                    linked_runs[slip.journal_entry].add(slip.payroll_entry)
+        accrual_runs = {name: next(iter(runs)) for name, runs in linked_runs.items() if len(runs)==1}
+        self.runs_by_period = self.payroll_runs()
+        forecast_runs = set(self.runs_by_period.values())
+        forecast_runs.update(slip.payroll_entry for slip in slips if slip.get('payroll_entry')
+            and s.start.strftime('%Y-%m')<=salary_period(slip)<=s.end.strftime('%Y-%m'))
+        lots,advance,self.posted_by_run=reconcile_runs(rows,accrual_runs,forecast_runs)
         balance=money(sum((money(row['credit'])-money(row['debit']) for row in rows),money(0)))
         reserved=money(0)
+        lot_months = defaultdict(int)
+        for lot in lots:
+            periods=linked_periods.get(lot['name'],set())
+            period=next(iter(periods)) if len(periods)==1 else as_date(lot['date']).strftime('%Y-%m')
+            lot_months[period] += 1
         for lot in lots:
             periods=linked_periods.get(lot['name'],set())
             period=next(iter(periods)) if len(periods)==1 else as_date(lot['date']).strftime('%Y-%m')
             payday=max(as_date(period+'-28'),as_date(lot['date']))
             amount=lot['amount']
-            amount_reserved=s.journals().reserve_payable(s.payroll_account,amount)
+            run = accrual_runs.get(lot['name'])
+            amount_reserved = self.reserve_run(run, amount) if run else money(0)
+            if lot_months[period]==1:
+                first = as_date(period+'-01')
+                last = first.replace(day=monthrange(first.year,first.month)[1])
+                amount_reserved += s.journals().reserve_payable(s.payroll_account,
+                    amount-amount_reserved,not_before=first,not_after=last,
+                    description='Unlinked payroll payment provisionally offsets booked payroll')
             reserved+=amount_reserved
             s.event(s.due(payday,'Recorded payroll balance'),'payroll',amount-amount_reserved,
-                'Account',s.payroll_account,'Recorded Payroll Payable balance; pooled ledger reconciliation',
-                related_doctype=lot['doctype'],related_name=lot['name'])
+                'Account',s.payroll_account,'Recorded payroll balance to reconcile',
+                related_doctype=lot['doctype'],related_name=lot['name'],
+                related_documents=[dict(doctype='Payroll Entry',name=run)] if run else [])
         s.payroll_reconciliation=dict(account=s.payroll_account,balance=str(balance),prepayment=str(advance),
             scheduled=str(reserved),remaining=str(money(sum((lot['amount'] for lot in lots),money(0))-reserved)),
             cutoff=str(s.start),cycle_start_day=self.cycle_day,basis='Posted Payroll Payable ledger; exact balance, including rounding differences')
@@ -119,16 +201,19 @@ class Payroll(object):
                 continue
             linked=batch_links[(period,batch)]
             is_batch=bool(linked[0].get('payroll_entry'))
-            pending=s.journals().reserve('Payroll Entry',batch,total) if is_batch else money(0)
-            # Submitted future bank JEs are not in the opening ledger; reserve them too.
-            pending+=s.journals().reserve_future_payroll(batch,max(total-pending,money(0))) if is_batch else money(0)
-            pending+=s.journals().reserve_payable(s.payroll_account,max(total-pending,money(0)),not_before=as_date(period+'-01'),not_after=as_date(period+'-01').replace(day=monthrange(int(period[:4]),int(period[5:]))[1]),
-                description='Scheduled Payroll Payable payment replaces forward Salary Slip forecast')
+            if is_batch:
+                paid = min(total,self.posted_by_run[batch])
+                self.posted_by_run[batch] -= paid
+                total -= paid
+            pending = self.reserve_run(batch,total) if is_batch and total else money(0)
             s.event(s.due(as_date(period+'-28'),batch+' payroll'),'payroll',max(total-pending,money(0)),
                 'Payroll Entry' if is_batch else 'Salary Slip',batch,
                 'Submitted Salary Slip net pay; salary month '+period,
                 related_documents=[dict(doctype='Salary Slip',name=slip.name) for slip in linked])
         self.estimates(actual,advance)
+        for run, amount in sorted(self.posted_by_run.items()):
+            if amount:
+                s.warn('{0}: posted payroll payments exceed the matched payroll amount by {1:,.3f}; review the difference.'.format(run,amount))
 
     def loan_repayments(self,employees,first,last):
         """Read permitted active loans and their unpaid schedules once per run."""
@@ -157,6 +242,14 @@ class Payroll(object):
 
     def estimates(self,actual,advance=0):
         s=self.s
+        submitted_periods = {period for _, period in actual}
+        paydays = [payday for payday in occurrences(date(s.start.year,s.start.month,28),
+            s.start.replace(day=1),s.end,1) if payday.strftime('%Y-%m') not in submitted_periods]
+        s.payroll_loan_names=[]
+        if advance:
+            s.warn('Payroll Payable has a debit balance of {0:,.3f}; review salary prepayments. It is not automatically deducted from unrelated future employees.'.format(advance))
+        if not paydays:
+            return
         assignments=defaultdict(list)
         for assignment in s.documents('Salary Structure Assignment',{'docstatus':1,'from_date':['<=',s.end]}):
             assignments[assignment.employee].append(assignment)
@@ -165,16 +258,14 @@ class Payroll(object):
         employees={employee.name:employee for employee in s.documents('Employee',{'status':'Active'})}
         for employee in s.documents('Employee',{'status':'Left','relieving_date':['>=',earliest]}):employees[employee.name]=employee
         employees=list(employees.values())
-        paydays=list(occurrences(date(s.start.year,s.start.month,28),date(s.start.year,s.start.month,1),s.end,1))
-        last_period=period_bounds(paydays[-1].strftime('%Y-%m'),getattr(self,'cycle_day',1))[1] if paydays else s.end
-        estimated=[e.name for e in employees if assignments.get(e.name) and any((e.name,day.strftime('%Y-%m')) not in actual for day in paydays)]
+        last_period=period_bounds(paydays[-1].strftime('%Y-%m'),getattr(self,'cycle_day',1))[1]
+        estimated=[e.name for e in employees if assignments.get(e.name)]
         loans=self.loan_repayments(estimated,earliest,last_period)
-        s.payroll_loan_names=[]
-        for payday in occurrences(date(s.start.year,s.start.month,28),date(s.start.year,s.start.month,1),s.end,1):
+        for payday in paydays:
             period=payday.strftime('%Y-%m');first,last=period_bounds(period,getattr(self,'cycle_day',1))
             period_days=(last-first).days+1
+            estimates=[]
             for employee in employees:
-                if (employee.name,period) in actual:continue
                 if employee.date_of_joining and as_date(employee.date_of_joining)>last:continue
                 if employee.relieving_date and as_date(employee.relieving_date)<first:continue
                 active_from=max(first,as_date(employee.date_of_joining)) if employee.date_of_joining else first
@@ -208,12 +299,34 @@ class Payroll(object):
                 if loan_total>before_loan:
                     s.warn('{0}: loan repayments {1:,.3f} exceed estimated salary {2:,.3f} for {3}; cash payroll is zero. Review {4}.'.format(
                         employee.name,loan_total,before_loan,period,', '.join(loan_names)))
-                scheduled=s.journals().reserve_payable(s.payroll_account,amount,not_before=payday.replace(day=1),not_after=payday.replace(day=monthrange(payday.year,payday.month)[1]),
-                    description='Scheduled Payroll Payable payment replaces forward salary estimate')
-                s.event(s.due(payday,employee.name+' payroll'),'payroll',max(amount-scheduled,money(0)),'Salary Structure Assignment',assignment.name,
-                    'Monthly salary estimate; {0}; payment on 28th{1}'.format(period,
-                        '; loan repayment {0:,.3f}'.format(loan_total) if loan_total else ''),
-                    salary_before_loan=before_loan,loan_repayment=loan_total,salary_after_loan=amount,
-                    related_documents=[dict(doctype='Loan',name=name) for name in loan_names])
-        if advance:
-            s.warn('Payroll Payable has a debit balance of {0:,.3f}; review salary prepayments. It is not automatically deducted from unrelated future employees.'.format(advance))
+                if amount:
+                    estimates.append((assignment.name,before_loan,loan_total,amount,loan_names))
+            self.emit_estimate(payday,period,estimates)
+
+    def emit_estimate(self,payday,period,estimates):
+        if not estimates:
+            return
+        s = self.s
+        total = sum(row[3] for row in estimates)
+        run = getattr(self,'runs_by_period',{}).get(period)
+        remaining = total
+        if run:
+            paid = min(total,self.posted_by_run[run])
+            self.posted_by_run[run] -= paid
+            remaining -= paid
+            scheduled = self.reserve_run(run,remaining) if remaining else money(0)
+            remaining -= scheduled
+            if paid or scheduled:
+                s.warn('{0}: payroll payment recorded before Salary Slips were submitted. Coverage is provisional.'.format(run))
+        references = [dict(doctype='Loan',name=name) for name in sorted({name for row in estimates for name in row[4]})]
+        single = len(estimates)==1
+        if not single:
+            references.extend(dict(doctype='Salary Structure Assignment',name=row[0]) for row in estimates)
+        if run:
+            references.append(dict(doctype='Payroll Entry',name=run))
+        s.event(s.due(max(payday,s.start),'Estimated payroll'),'payroll',remaining,
+            'Salary Structure Assignment' if single else None,estimates[0][0] if single else None,
+            'Estimated payroll from Salary Structures; {0}'.format(period),original_due_date=payday if payday<s.start else None,
+            payroll_estimate=True,
+            salary_before_loan=sum(row[1] for row in estimates),loan_repayment=sum(row[2] for row in estimates),
+            salary_after_loan=total,related_documents=references)

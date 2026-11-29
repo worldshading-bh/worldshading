@@ -49,17 +49,28 @@ class PayrollLoanTests(unittest.TestCase):
         self.assertEqual({r['name'] for r in first['related_documents']},{'L1','L2'})
         self.assertEqual(loader.call_count,1)
 
-    def test_scheduled_payroll_is_matched_after_loan_deduction(self):
+    def test_linked_scheduled_payroll_is_matched_after_loan_deduction(self):
         source=self.source();source.end=date(2026,11,30);payroll=Payroll(source)
-        reserve=Mock(return_value=Decimal(20));source.journals=lambda:SimpleNamespace(reserve_payable=reserve)
+        payroll.runs_by_period={'2026-11':'RUN'}
+        payroll.posted_by_run={'RUN':Decimal(0)}
+        reserve=Mock(return_value=Decimal(20))
+        source.journals=lambda:SimpleNamespace(reserve=reserve,reserve_future_payroll=lambda *args:Decimal(0))
         with patch.object(Payroll,'loan_repayments',return_value={'EMP':[dict(loan='L',date=date(2026,11,1),amount=50)]}):payroll.estimates({})
-        self.assertEqual(reserve.call_args[0][1],150)
+        reserve.assert_called_once_with('Payroll Entry','RUN',Decimal(150))
         self.assertEqual(source.events[0]['amount'],130)
 
     def test_excess_deduction_does_not_create_cash_incoming(self):
         source=self.source();source.end=date(2026,11,30);payroll=Payroll(source)
         with patch.object(Payroll,'loan_repayments',return_value={'EMP':[dict(loan='L',date=date(2026,11,1),amount=250)]}):payroll.estimates({})
         self.assertEqual(source.events,[]);self.assertTrue(any('loan' in warning.lower() for warning in source.warnings))
+
+    def test_missing_slip_is_skipped_only_in_month_with_submitted_payroll(self):
+        source=self.source()
+        payroll=Payroll(source)
+        with patch.object(Payroll,'loan_repayments',return_value={}):
+            payroll.estimates({('OTHER','2026-11'):['submitted slip']})
+        self.assertEqual([(event['date'],event['amount']) for event in source.events],
+            [(date(2026,12,28),Decimal(200)),(date(2027,1,28),Decimal(200))])
 
     def test_no_loan_permission_is_explicit_and_does_not_query(self):
         source=self.source()

@@ -1,10 +1,10 @@
 /* Single view and source drilldown use loaded prepared data, never a new request. */
 const fs=require('fs'),vm=require('vm'),assert=require('assert'),path=require('path');
-let buttons={},boundClick,summaryHTML='',dialog;
+let buttons={},boundClick,summaryHTML='',dialog,detailKind='other_receipts';
 const box={length:1,html:html=>{summaryHTML=html;return box;},off:()=>box,
  on:(event,selector,handler)=>{boundClick=handler;return box;}};
 const context={__:s=>s,console,format_currency:(v,c)=>String(c||'BHD')+' '+v,
- $:()=>({attr:name=>name==='data-key'?'2026-11-10':'other_receipts'}),
+ $:()=>({attr:name=>name==='data-key'?'2026-11-10':detailKind}),
  frappe:{query_reports:{},defaults:{get_user_default:()=> 'Example'},
  datetime:{get_today:()=> '2026-11-10',add_months:()=> '2027-02-10'},utils:{escape_html:s=>String(s).replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')},
  ui:{Dialog:function(options){dialog=options;this.show=()=>{};}},
@@ -43,6 +43,16 @@ const html=dialog.fields[0].options;
 assert(html.includes('GLP-INCOMING'));assert(html.includes('PI-REFERENCE'));assert(html.includes('target="_blank"'));assert(html.includes('Pending Bank Payment - Chkr'));assert(html.includes('&lt;incoming&gt;'));
 assert(!html.includes('GLP-OUTGOING'));assert(!html.includes('Closing Without Purchase'));
 assert(dialog.title.includes('Other Incoming'));
+const payrollSources=[{category:'payroll',doctype:'Journal Entry',name:'PAYROLL-JV',date:'2026-11-10',amount:278.553},
+    {category:'payroll',doctype:'Journal Entry',name:'PAYROLL-JV',date:'2026-11-10',amount:1101.447}];
+report.prepare_report_data({columns:[],result:[Object.assign({},rows[0],{sources:payrollSources})]});
+detailKind='payroll';
+boundClick.call({}, {preventDefault:()=>{}});
+const payrollHTML=dialog.fields[0].options;
+assert.strictEqual((payrollHTML.match(/>PAYROLL-JV</g) || []).length,1);
+assert(payrollHTML.includes('BHD 1380'));
+assert.strictEqual(payrollSources[0].amount,278.553);
+detailKind='other_receipts';
 let ordinary=settings.formatter(10,0,{fieldname:'opening_cash'},{closing_cash:-10},format);
 let closing=settings.formatter(-10,0,{fieldname:'closing_cash'},{closing_cash:-10},format);
 assert(ordinary.includes('cashflow-negative-cell'));assert(!ordinary.includes('color:#b42318'));assert(closing.includes('color:#b42318'));

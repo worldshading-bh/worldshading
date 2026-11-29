@@ -1137,6 +1137,35 @@
         }
     }
 
+    function combine_payroll_journals(items) {
+        var grouped = Object.create(null);
+        return items.reduce(function(result,item) {
+            if (item.category !== 'payroll' || item.doctype !== 'Journal Entry' || !item.name) {
+                result.push(item);
+                return result;
+            }
+            var key = JSON.stringify([item.date,item.name]);
+            var existing = grouped[key];
+            if (!existing) {
+                existing = Object.assign({},item);
+                existing.related_documents = (item.related_documents || []).slice();
+                grouped[key] = existing;
+                result.push(existing);
+                return result;
+            }
+            existing.amount = (Math.round(Number(existing.amount)*1000) + Math.round(Number(item.amount)*1000))/1000;
+            existing.description = __('Payroll payment');
+            var references = (item.related_documents || []).slice();
+            if (item.related_doctype && item.related_name) references.push({doctype:item.related_doctype,name:item.related_name});
+            references.forEach(function(ref) {
+                if ((ref.doctype === existing.related_doctype && ref.name === existing.related_name) ||
+                    existing.related_documents.some(function(saved){return saved.doctype === ref.doctype && saved.name === ref.name;})) return;
+                existing.related_documents.push(ref);
+            });
+            return result;
+        },[]);
+    }
+
     function show_details(report,key,kind) {
         var row=(report.data || []).find(function(item){return String(item.month || item.date)===key;});if(!row)return;
         var definition=detail_fields.find(function(field){return field[0]===kind;});
@@ -1162,6 +1191,7 @@
         }
         var vat_items=items.filter(function(item){return item.category==='vat_accrual';});
         items=items.filter(function(item){return item.category!=='vat_accrual';});
+        items=combine_payroll_journals(items);
         if(!items.length)html+='<tr><td colspan="3">'+__('No entries for this date.')+'</td></tr>';
         items.forEach(function(item){
             var field=detail_fields.find(function(value){return value[0]===item.category;});
@@ -1170,7 +1200,12 @@
             if(item.doctype && item.name)notes='<a target="_blank" rel="noopener" href="#Form/'+encodeURIComponent(item.doctype)+'/'+encodeURIComponent(item.name)+'">'+esc(item.name)+'</a>';
             var related=Array.isArray(item.related_documents)?item.related_documents.slice():[];
             if(item.related_doctype && item.related_name)related.push({doctype:item.related_doctype,name:item.related_name});
-            if(related.length)notes+='<div>'+related.map(function(ref){return '<a target="_blank" rel="noopener" href="#Form/'+encodeURIComponent(ref.doctype)+'/'+encodeURIComponent(ref.name)+'">'+esc(ref.name)+'</a>';}).join(', ')+'</div>';
+            if(related.length) {
+                var sourceLinks=related.map(function(ref){return '<a target="_blank" rel="noopener" href="#Form/'+encodeURIComponent(ref.doctype)+'/'+encodeURIComponent(ref.name)+'">'+esc(ref.name)+'</a>';}).join(', ');
+                notes+=item.payroll_estimate && related.length>1 ?
+                    '<details><summary>'+__('Payroll source documents')+'</summary><div>'+sourceLinks+'</div></details>' :
+                    '<div>'+sourceLinks+'</div>';
+            }
             var description=item.description || '';
             if(item.scenario) description=item.purchase_number?__('Purchase')+' '+item.purchase_number:(['customs','import_vat'].indexOf(item.category)>=0?__('Proposed purchase'):'');
             if(description && !item.scenario) description=description.replace(/^Scheduled payment; /,'').replace(/; original due \d{4}-\d{2}-\d{2}/g,'');
@@ -1303,7 +1338,7 @@
             {fieldname: 'overdue_policy', fieldtype: 'Data', hidden: 1, default: 'review-v1'},
             {fieldname: 'purchase_scenario', fieldtype: 'Small Text', hidden:1, default:'{}'},
             {fieldname:'today_policy',fieldtype:'Data',hidden:1,default:'auto-v1'},
-            {fieldname:'payroll_policy',fieldtype:'Data',hidden:1,default:'ledger-v1'},
+            {fieldname:'payroll_policy',fieldtype:'Data',hidden:1,default:'ledger-v3'},
             {fieldname:'sales_policy',fieldtype:'Data',hidden:1,default:'rolling-history-v1'},
             {fieldname:'vat_policy',fieldtype:'Data',hidden:1,default:'quarter-v4'},
             {fieldname: 'scenario_policy', fieldtype:'Data', hidden:1, default:'purchase-budget-v4'},

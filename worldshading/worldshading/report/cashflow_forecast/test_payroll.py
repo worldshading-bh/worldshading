@@ -20,6 +20,30 @@ class PayrollAccountingTests(unittest.TestCase):
     def test_salary_period_is_end_month(self):
         self.assertEqual(salary_period(dict(start_date='2026-05-20',end_date='2026-06-19')),'2026-06')
 
+    def test_linked_posted_payment_clears_its_own_run_before_older_unlinked_balance(self):
+        from worldshading.worldshading.report.cashflow_forecast.payroll import reconcile_runs
+        rows = [
+            dict(date='2026-10-28', name='OCT', credit=40),
+            dict(date='2026-11-25', name='BANK', debit=100, payroll_payments={'NOV': 100}),
+            dict(date='2026-11-28', name='NOV-ACCRUAL', credit=90),
+        ]
+        lots, advance, remainder = reconcile_runs(rows, {'NOV-ACCRUAL': 'NOV'})
+        self.assertEqual([(r['name'], r['amount']) for r in lots], [('OCT', 40)])
+        self.assertEqual(advance, 0)
+        self.assertEqual(remainder['NOV'], 10)
+
+    def test_old_payment_without_traceable_accrual_stays_in_legacy_ledger(self):
+        from worldshading.worldshading.report.cashflow_forecast.payroll import reconcile_runs
+        rows = [
+            dict(date='2022-06-28', name='OLD-ACCRUAL', credit=100),
+            dict(date='2022-06-29', name='OLD-PAYMENT', debit=100, payroll_payments={'OLD-RUN': 100}),
+            dict(date='2026-11-28', name='NOV-ACCRUAL', credit=90),
+        ]
+        lots, advance, remainder = reconcile_runs(rows, {'NOV-ACCRUAL':'NOV'})
+        self.assertEqual([(r['name'],r['amount']) for r in lots],[('NOV-ACCRUAL',90)])
+        self.assertEqual(advance,0)
+        self.assertNotIn('OLD-RUN',remainder)
+
 class PayrollAdapterTests(unittest.TestCase):
     def source(self,start='2026-11-11',end='2026-12-31'):
         import frappe
@@ -67,6 +91,30 @@ class PayrollAdapterTests(unittest.TestCase):
         self.run_payroll(s,[slip],[])
         self.assertEqual(s.events[0]['date'],date(2026,6,28));self.assertEqual(s.events[0]['amount'],Decimal('100.123'))
         s.journals().reserve.assert_called_once_with('Payroll Entry','RUN',Decimal('100.123'))
+
+    def test_fully_paid_linked_run_has_no_overdue_payroll(self):
+        import frappe
+        s=self.source('2026-11-29','2026-11-30')
+        slip=frappe._dict(name='SS',employee='E',start_date='2026-10-20',end_date='2026-11-19',
+            net_pay=100,journal_entry='BOOK',payroll_entry='RUN')
+        rows=[dict(date='2026-11-28',doctype='Journal Entry',name='BOOK',credit=100,debit=0),
+              dict(date='2026-11-29',doctype='Journal Entry',name='BANK',credit=0,debit=100,payroll_payments={'RUN':100})]
+        self.run_payroll(s,[slip],rows)
+        self.assertEqual(s.events,[])
+        self.assertEqual(s.overdue,[])
+
+    def test_unsubmitted_payroll_shows_as_one_planning_amount_without_overdue_gate(self):
+        from worldshading.worldshading.report.cashflow_forecast.payroll import Payroll
+        s=self.source('2026-11-29','2026-11-30')
+        s.include_overdue=False
+        Payroll(s).emit_estimate(date(2026,11,28),'2026-11',[
+            ('FIRST',Decimal(100),Decimal(0),Decimal(100),[]),
+            ('SECOND',Decimal(150),Decimal(20),Decimal(130),['LOAN'])])
+        self.assertEqual(s.overdue,[])
+        self.assertEqual(len(s.events),1)
+        self.assertEqual(s.events[0]['amount'],Decimal(230))
+        self.assertEqual(s.events[0]['date'],s.start)
+        self.assertIn('Estimated payroll',s.events[0]['description'])
 
     def test_past_unverified_slip_is_flagged_not_assumed_unpaid_or_paid(self):
         import frappe
@@ -193,3 +241,4 @@ class PayrollAdapterTests(unittest.TestCase):
         totals={}
         for event in s.events:totals[event['date']]=totals.get(event['date'],0)+event['amount']
         self.assertEqual(totals,{date(2026,11,28):100,date(2026,12,28):100})
+        self.assertTrue(all(event['doctype']=='Salary Structure Assignment' for event in s.events))
