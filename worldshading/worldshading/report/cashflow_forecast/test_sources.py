@@ -24,7 +24,7 @@ class PayrollFixtureTests(unittest.TestCase):
         source.start, source.end = date(2026, 11, 9), date(2026, 11, 30)
         source.events, source.warnings, source.include_overdue = [], [], True
         source.documents = lambda dt, filters=None: iter({'Employee': [employee],
-            'Salary Structure Assignment': [assignment], 'Salary Slip': []}[dt])
+            'Salary Structure Assignment': [assignment], 'Salary Slip': [], 'Payroll Entry': []}[dt])
         from worldshading.worldshading.report.cashflow_forecast.payroll import Payroll
         source.payroll_account='Payroll';source.journals=lambda:SimpleNamespace(reserve_payable=lambda *args,**kwargs:Decimal(0))
         with patch.object(frappe, 'has_permission', return_value=True), patch.object(frappe, 'get_doc', return_value=structure), \
@@ -42,9 +42,9 @@ class PayrollFixtureTests(unittest.TestCase):
         source.start, source.end = date(2026, 11, 9), date(2026, 11, 30)
         source.events, source.warnings, source.include_overdue = [], [], True
         source.documents = lambda dt, filters=None: iter({'Employee': [],
-            'Salary Structure Assignment': [], 'Salary Slip': [slip]}[dt])
+            'Salary Structure Assignment': [], 'Salary Slip': [slip], 'Payroll Entry': []}[dt])
         from worldshading.worldshading.report.cashflow_forecast.payroll import Payroll
-        source.payroll_account='Payroll';source.journals=lambda:SimpleNamespace(reserve_payable=lambda *args:Decimal(0))
+        source.payroll_account='Payroll';source.journals=lambda:SimpleNamespace(reserve_payable=lambda *args,**kwargs:Decimal(0))
         with patch.object(frappe, 'has_permission', return_value=True),patch.object(Payroll,'slips',return_value=[slip]), \
              patch.object(Payroll,'booked_rows',return_value=[dict(date='2026-10-28',doctype='Journal Entry',name='BOOK',credit=200,debit=0)]):
             source.payroll()
