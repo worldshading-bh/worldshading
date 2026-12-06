@@ -328,6 +328,7 @@ function install_purchase_plan_column_layout(report) {
 			this.load_report = load;
 			this.purchase_plan_layout_render = null;
 			this.purchase_plan_column_layout = null;
+			this.purchase_plan_active_layout = null;
 			return load.apply(this, arguments);
 		};
 	}
@@ -354,7 +355,13 @@ function purchase_plan_remember_column_widths(report, table) {
 	layout.widths = layout.widths || {};
 	table.datamanager.getColumns(true).forEach(function (column) {
 		var field = purchase_plan_column_field(column);
-		var width = Math.round(Number(column.width));
+		var header = table.header && table.header.querySelector(
+			".dt-cell__content--header-" + column.colIndex
+		);
+		// DataTable puts the final dragged width on the header's content element.
+		// Use its pixel width, avoiding the outer cell's borders and padding.
+		var header_width = header && parseFloat(header.style.width);
+		var width = Math.round(header_width > 0 ? header_width : Number(column.width));
 		if (field && width > 0 && isFinite(width)) {
 			layout.widths[field] = Math.min(width, 4096);
 		}
@@ -390,6 +397,10 @@ function save_purchase_plan_column_template(report) {
 			pins: layout.pins.slice(), order: layout.order.slice(),
 			widths: Object.assign({}, layout.widths)
 		};
+		if (!Object.keys(template.widths).length) {
+			frappe.msgprint(__("Wait for the report grid to finish rendering before saving its column widths."));
+			return;
+		}
 		return get_purchase_plan_column_templates().then(function (templates) {
 			var index = templates.findIndex(function (saved) {
 				return saved.name.toLowerCase() === name.toLowerCase();
@@ -405,6 +416,16 @@ function save_purchase_plan_column_template(report) {
 					freeze: true
 				}).then(function (response) {
 					if (response && response.message) {
+						var saved_widths = response.message.widths;
+						if (!saved_widths || Object.keys(template.widths).some(function (field) {
+							return saved_widths[field] !== template.widths[field];
+						})) {
+							frappe.msgprint(__("The server saved the layout without all column widths. Reload the web workers and save the layout again."));
+							return;
+						}
+						if (frappe.query_report === report && report.report_name === "Purchase Plan") {
+							report.purchase_plan_active_layout = response.message.name;
+						}
 						frappe.show_alert({message: __("Shared column layout saved"), indicator: "green"});
 					}
 				});
@@ -414,58 +435,121 @@ function save_purchase_plan_column_template(report) {
 			}
 			frappe.confirm(__("Replace the shared layout with this name for everyone?"), save);
 		});
-	}, __("Save Current Layout"), __("Save"));
+	}, __("Save New Layout"), __("Save"));
 }
 
 
-function choose_purchase_plan_column_template(report, title, action_label, action) {
-	return get_purchase_plan_column_templates().then(function (templates) {
-		if (frappe.query_report !== report || report.report_name !== "Purchase Plan") {
-			return;
-		}
-		if (!templates.length) {
-			frappe.msgprint(__("There are no shared column layouts yet."));
-			return;
-		}
-		var options = [""].concat(templates.map(function (template, index) {
-			return {value: String(index), label: frappe.utils.escape_html(template.name)};
-		}));
-		frappe.prompt([{
-			fieldname: "layout", label: __("Saved Layout"), fieldtype: "Select",
-			options: options, reqd: 1
-		}], function (values) {
-			var template = values.layout !== "" && templates[Number(values.layout)];
-			if (template && frappe.query_report === report && report.report_name === "Purchase Plan") {
-				return action(template);
+function reset_purchase_plan_column_template(report) {
+	report.purchase_plan_active_layout = null;
+	report.purchase_plan_column_layout = null;
+	render_purchase_plan_column_layout(report);
+}
+
+
+function is_purchase_plan_column_template_active(report, template) {
+	return Boolean(report.purchase_plan_active_layout &&
+		report.purchase_plan_active_layout.toLowerCase() === template.name.toLowerCase());
+}
+
+
+function toggle_purchase_plan_column_template(report, template) {
+	if (is_purchase_plan_column_template_active(report, template)) {
+		reset_purchase_plan_column_template(report);
+		return;
+	}
+	report.purchase_plan_active_layout = template.name;
+	report.purchase_plan_column_layout = {
+		pins: template.pins.slice(), order: template.order.slice(),
+		widths: Object.assign({}, template.widths)
+	};
+	render_purchase_plan_column_layout(report);
+}
+
+
+function delete_purchase_plan_column_template(report, template) {
+	frappe.confirm(__("Delete this shared layout for everyone?"), function () {
+		return frappe.call({
+			method: "worldshading.worldshading.report.purchase_plan.purchase_plan.delete_purchase_plan_shared_layout",
+			args: {name: template.name, revision: template.revision},
+			freeze: true
+		}).then(function (response) {
+			if (response && !response.exc) {
+				if (frappe.query_report === report && report.report_name === "Purchase Plan" &&
+						is_purchase_plan_column_template_active(report, template)) {
+					reset_purchase_plan_column_template(report);
+				}
+				frappe.show_alert({message: __("Shared column layout deleted"), indicator: "green"});
 			}
-		}, title, action_label);
+		});
 	});
 }
 
 
-function load_purchase_plan_column_template(report) {
-	return choose_purchase_plan_column_template(report, __("Load Saved Layout"), __("Apply"), function (template) {
-		report.purchase_plan_column_layout = {
-			pins: template.pins.slice(), order: template.order.slice(),
-			widths: Object.assign({}, template.widths)
+function setup_purchase_plan_column_layout_menu(report) {
+	var group = report.page.get_or_add_inner_group_button(__("Column Layout"));
+	report.page.inner_toolbar.removeClass("hide");
+	var menu = group.find(".dropdown-menu").css({"min-width": "240px", "max-width": "380px"});
+	var can_manage = frappe.user.has_role(["Administrator", "Accounts Manager", "System Manager"]);
+	var request_id = 0;
+	var status = function (message) {
+		menu.empty();
+		$('<li class="dropdown-header" role="status"></li>').text(message).appendTo(menu);
+	};
+	var menu_action = function (label, action) {
+		var row = $("<li></li>").appendTo(menu);
+		$('<a href="#" role="menuitem"></a>').text(label).on("click", function (event) {
+			event.preventDefault();
+			action();
+		}).appendTo(row);
+	};
+	var event_name = "show.bs.dropdown.purchase_plan_column_layout";
+	group.off(event_name).on(event_name, function () {
+		var current_request = ++request_id;
+		status(__("Loading layouts…"));
+		var is_current_request = function () {
+			return current_request === request_id && frappe.query_report === report &&
+				report.report_name === "Purchase Plan";
 		};
-		render_purchase_plan_column_layout(report);
-	});
-}
-
-
-function delete_purchase_plan_column_template(report) {
-	return choose_purchase_plan_column_template(report, __("Delete Saved Layout"), __("Delete"), function (template) {
-		frappe.confirm(__("Delete this shared layout for everyone?"), function () {
-			return frappe.call({
-				method: "worldshading.worldshading.report.purchase_plan.purchase_plan.delete_purchase_plan_shared_layout",
-				args: {name: template.name, revision: template.revision},
-				freeze: true
-			}).then(function (response) {
-				if (response && !response.exc) {
-					frappe.show_alert({message: __("Shared column layout deleted"), indicator: "green"});
+		return get_purchase_plan_column_templates().then(function (templates) {
+			if (!is_current_request()) {
+				return;
+			}
+			menu.empty();
+			if (!templates.length) {
+				status(__("No shared layouts yet"));
+			}
+			templates.forEach(function (template) {
+				var active = is_purchase_plan_column_template_active(report, template);
+				var row = $("<li></li>").css({display: "flex", "align-items": "center"}).appendTo(menu);
+				var link = $('<a href="#" role="menuitemcheckbox"></a>')
+					.attr({"aria-checked": String(active), title: template.name})
+					.css({flex: "1", "min-width": "0", overflow: "hidden", "text-overflow": "ellipsis"})
+					.on("click", function (event) {
+						event.preventDefault();
+						toggle_purchase_plan_column_template(report, template);
+					}).appendTo(row);
+				$('<span aria-hidden="true"></span>').css({display: "inline-block", width: "18px"})
+					.text(active ? "✓" : "").appendTo(link);
+				$("<span></span>").text(template.name).appendTo(link);
+				if (can_manage) {
+					$('<button type="button" class="btn btn-link btn-xs"><span class="octicon octicon-trashcan" aria-hidden="true"></span></button>')
+						.attr({"aria-label": __("Delete layout") + " " + template.name, title: __("Delete layout")})
+						.css({"margin-right": "8px"})
+						.on("click", function (event) {
+							event.preventDefault();
+							delete_purchase_plan_column_template(report, template);
+						}).appendTo(row);
 				}
 			});
+			$('<li class="divider" role="separator"></li>').appendTo(menu);
+			menu_action(__("Reset to Default"), function () { reset_purchase_plan_column_template(report); });
+			if (can_manage) {
+				menu_action("+ " + __("Save New Layout"), function () { save_purchase_plan_column_template(report); });
+			}
+		}, function () {
+			if (is_current_request()) {
+				status(__("Could not load shared layouts"));
+			}
 		});
 	});
 }
@@ -824,6 +908,12 @@ function apply_purchase_plan_sticky_columns(datatable) {
 			datatable.on(event_name, function (column) {
 				if (!datatable.purchase_plan_layout_cleanup) {
 					return;
+				}
+				// v12 rebuilds the header for these actions without restoring every
+				// inline width. Restore the widths already tracked by field/index.
+				if (datatable.style && datatable.style.refreshColumnWidth) {
+					datatable.style.refreshColumnWidth();
+					datatable.style.setBodyStyle();
 				}
 				if (event_name !== "onSortColumn") {
 					purchase_plan_remember_column_order(report, datatable);
@@ -2399,22 +2489,7 @@ frappe.query_reports["Purchase Plan"] = {
 	"onload": function (report) {
 		install_purchase_plan_column_layout(report);
 		apply_purchase_plan_filter_labels(report);
-		var column_layout_menu = __("Column Layout");
-		if (frappe.user.has_role(["Administrator", "Accounts Manager", "System Manager"])) {
-			report.page.add_inner_button(__("Save Current Layout"), function () {
-				save_purchase_plan_column_template(report);
-			}, column_layout_menu);
-			report.page.add_inner_button(__("Delete Saved Layout"), function () {
-				return delete_purchase_plan_column_template(report);
-			}, column_layout_menu);
-		}
-		report.page.add_inner_button(__("Load Saved Layout"), function () {
-			return load_purchase_plan_column_template(report);
-		}, column_layout_menu);
-		report.page.add_inner_button(__("Reset to Default"), function () {
-			report.purchase_plan_column_layout = null;
-			render_purchase_plan_column_layout(report);
-		}, column_layout_menu);
+		setup_purchase_plan_column_layout_menu(report);
 		report.page.add_inner_button(__("Combine Items"), function () {
 			show_purchase_plan_combine_dialog(report);
 		});
@@ -2602,7 +2677,9 @@ frappe.query_reports["Purchase Plan"] = {
 			: column;
 		value = default_formatter(value, row, display_column, data);
 		var cell_tooltip = purchase_plan_combined_tooltip(data, column.fieldname);
-		if (column.fieldname === "available_total_qty") {
+		if (column.fieldname === "available_quantity" && data && data.item) {
+			cell_tooltip = __("Total qty of {0}", [data.item]);
+		} else if (column.fieldname === "available_total_qty") {
 			cell_tooltip = purchase_plan_available_qty_tooltip(data) || cell_tooltip;
 		}
 		if (column.fieldname == "monthy_sales" && data &&
