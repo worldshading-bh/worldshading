@@ -79,6 +79,40 @@ class TestPurchasePlanRepackAlternatives(unittest.TestCase):
 		self.assertIn('Repack-KM3004-1', alternative_detail)
 		self.assertIn('HA2004', alternative_detail)
 
+	def test_roll_to_roll_correction_does_not_pass_cut_sales_or_stock_upstream(self):
+		rules = [
+			('Roll correction', [('D2245', 'Roll', 3)], [('D2242', 'Roll', 3)]),
+			('Cut D2242', [('D2242', 'Roll', 1)], [('DM2242', 'Meter', 60)]),
+			('Cut D2245', [('D2245', 'Roll', 1)], [('DM2245', 'Meter', 60)]),
+			('Meter conversion', [('M1', 'Meter', 2)], [('M2', 'Meter', 2)]),
+			('Mixed outputs', [('R1', 'Roll', 1)], [('R2', 'Roll', 1), ('M3', 'Meter', 5)]),
+		]
+
+		def fake_get_all(doctype, **kwargs):
+			if doctype == 'Repack Production Rule':
+				return [frappe._dict(name=name) for name, _, _ in rules]
+			side = {'Source Item': 1, 'Target Item': 2}[doctype]
+			return [
+				frappe._dict(parent=rule[0], item_code=item, uom=uom, qty=qty)
+				for rule in rules for item, uom, qty in rule[side]
+			]
+
+		purchase_plan.frappe.get_all = fake_get_all
+		context = purchase_plan.get_repack_context(['D2242', 'D2245', 'M2', 'R2'])
+		self.assertEqual(context['purchase_item_codes'], ['D2242', 'D2245', 'M1', 'R1'])
+		self.assertEqual(
+			[rule['name'] for rule in context['repack_rules']],
+			['Cut D2242', 'Cut D2245', 'Meter conversion', 'Mixed outputs']
+		)
+		for dm2242_qty, dm2245_qty in [(14, 49.08), (198.95, 120)]:
+			quantities, origins = purchase_plan.convert_repack_batch_values(
+				{'DM2242': dm2242_qty, 'DM2245': dm2245_qty}, context['repack_rules']
+			)
+			self.assertAlmostEqual(quantities['D2245'], dm2245_qty / 60)
+			self.assertEqual(origins['D2245'], {'DM2245'})
+			self.assertAlmostEqual(quantities['D2242'], dm2242_qty / 60)
+			self.assertEqual(origins['D2242'], {'DM2242'})
+
 
 if __name__ == '__main__':
 	unittest.main()
