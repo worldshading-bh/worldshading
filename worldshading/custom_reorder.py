@@ -152,7 +152,11 @@ def create_material_request(material_requests):
                             print(f"❌ Skipping {d.item_code} (Production) — no Production Source Warehouse configured for {d.warehouse}")
                             continue
 
-                    rules = frappe.get_all("Repack Production Rule", filters={"type": request_type})
+                    rules = frappe.get_all("Repack Production Rule", filters={"type": request_type},
+                                           fields=["name", "reorder_priority"])
+                    # Unassigned priorities follow positive ranks. Use the rule name to break ties.
+                    rules.sort(key=lambda rule: (max(cint(rule.reorder_priority), 0) or float("inf"),
+                                                 rule.name))
                     found = False
 
                     for rule in rules:
@@ -289,7 +293,11 @@ def create_material_request(material_requests):
                                     print(f"✅ MR Created: {mr.name}")
                                     mr_list.append(mr)
 
-                                break  # rule matched — break inner loop
+                                break
+                        else:
+                            continue
+                        break  # This recipe created the requests for this reorder row.
+
                     if not found:
                         print(f"📝 No rule found for {d.item_code} — will include in summary ToDo")
                         item_link = f"{frappe.utils.get_url()}/desk#Form/Item/{d.item_code}"

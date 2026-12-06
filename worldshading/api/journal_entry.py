@@ -180,12 +180,11 @@ def create_reverse_journal_entry(
             future_time = (datetime.now() + timedelta(seconds=5)).strftime("%Y-%m-%d %H:%M:%S")
             frappe.db.set_value("Journal Entry", return_jv.name, "modified", future_time)
 
-        #  SAFETY CHECK: Skip if this is first approval from main jv (no extra JV needed)
-        elif action_lower == "approved reconciliation" and (source.workflow_state or "").lower() == "cheque reconciliation":
-            return
+        elif action_lower == "approved reconciliation":
+            # Only a second or third cheque deposit needs a separate JV.
+            if state not in ("cheque reconciliation 2nd", "cheque reconciliation 3rd"):
+                return
 
-        elif "approved reconciliation" in action_lower:
-            # Approved Reconciliation (2nd/3rd) → only Deposit JV
             deposit_jv = make_reverse_jv(source, is_return=False)
             future_time = (datetime.now() + timedelta(seconds=5)).strftime("%Y-%m-%d %H:%M:%S")
             frappe.db.set_value("Journal Entry", deposit_jv.name, "modified", future_time)

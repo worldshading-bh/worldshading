@@ -127,12 +127,27 @@ def _current_expense(name):
     return frappe.get_doc(values)
 
 
+def payment_document(source):
+    return source.get('payment_document') or 'GL Payment'
+
+
+def payment_history_types():
+    yield 'GL Payment'
+    if frappe.db.has_column('Journal Entry', 'custom_expense_due_date'):
+        yield 'Journal Entry'
+
+
 def _payments(name, scheduled_date):
-    # Locking reads see committed state after waiting, even under REPEATABLE READ.
-    return frappe.db.sql('select {0} from `tabGL Payment` where custom_fixed_expense=%s '
-                         'and custom_expense_due_date=%s order by creation, name for update'.format(
-                             ', '.join('`{0}`'.format(f) for f in GROUP_FIELDS)),
-                         (name, scheduled_date), as_dict=True)
+    # The parent is locked first. Locking reads include transactions committed while waiting.
+    rows = []
+    for doctype in payment_history_types():
+        fields = ', '.join('total_debit as total_amount' if f == 'total_amount' and doctype == 'Journal Entry'
+                           else '`{0}`'.format(f) for f in GROUP_FIELDS)
+        rows.extend(frappe.db.sql(
+            'select {0}, %s as payment_doctype from `tab{1}` '
+            'where custom_fixed_expense=%s and custom_expense_due_date=%s for update'.format(fields, doctype),
+            (doctype, name, scheduled_date), as_dict=True))
+    return sorted(rows, key=lambda r: (r.creation, r.name, r.payment_doctype))
 
 
 def _snapshot(rows):
@@ -145,9 +160,12 @@ def _snapshot(rows):
 
 
 def _new_snapshot(source):
+    if payment_document(source) == 'Journal Entry':
+        from worldshading.api.fixed_expense_journal import new_snapshot
+        return new_snapshot(source)
     from worldshading.worldshading.doctype.fixed_expense.fixed_expense import _build_gl_payment
     payment = frappe.get_doc(_build_gl_payment(source.name, source=source))
-    return {'company': source.company, 'amount': payment.total_amount, 'amount_type': source.amount_type,
+    return {'company': source.company, 'amount': payment.get('total_amount') or payment.get('total_debit'), 'amount_type': source.amount_type,
             'precision': payment.precision('total_amount'),
             'currency': source.currency,
             'company_currency': source.company_currency,
@@ -180,7 +198,8 @@ def _state(source_name, scheduled_date, exclude=None):
     snapshot.setdefault('amount_type', source.amount_type)
     if snapshot['company'] != source.company:
         frappe.throw(_('The expense company differs from its saved payment history.'))
-    others = [r for r in rows if r.name != exclude]
+    others = [r for r in rows if (r.get('payment_doctype') or 'GL Payment', r.name)
+              != (exclude if isinstance(exclude, tuple) else ('GL Payment', exclude))]
     state = balance_from_payments(snapshot['amount'], others, snapshot['precision'], snapshot['amount_type'])
     return source, rows, snapshot, state
 
@@ -199,6 +218,7 @@ def payment_context(source_name, scheduled_due_date):
     _lock_expense(source_name)
     source, rows, snapshot, state = _state(source_name, scheduled_due_date)
     require_approved_expense(source)
+    require_payment_document(source, 'GL Payment')
     _available(state)
     return {'expense_amount': state['remaining'], 'amount_type': snapshot['amount_type'],
             'expense_snapshot': json.dumps(snapshot),
@@ -213,9 +233,11 @@ def get_payment_dates(source_name):
     dates = due_dates(source.first_due_date, source.billing_frequency, source.start_date,
                       due_date(nowdate(), source.billing_frequency, 1), source.end_date) if source.status == 'Active' else []
     # Include prior carried balances for this approved, active master.
-    for row in frappe.get_all('GL Payment', filters={'custom_fixed_expense': source_name,
-                             'custom_expense_due_date': ['is', 'set']}, fields=['custom_expense_due_date']):
-        dates.append(getdate(row.custom_expense_due_date))
+    _lock_expense(source_name)
+    for doctype in payment_history_types():
+        for row in frappe.get_all(doctype, filters={'custom_fixed_expense': source_name,
+                                 'custom_expense_due_date': ['is', 'set']}, fields=['custom_expense_due_date']):
+            dates.append(getdate(row.custom_expense_due_date))
     result = []
     for dt in sorted(set(dates)):
         rows = _payments(source_name, dt)
@@ -228,6 +250,25 @@ def get_payment_dates(source_name):
     return result
 
 
+def require_payment_document(source, doctype):
+    if payment_document(source) != doctype:
+        frappe.throw(_('This Fixed Expense is configured to create {0}.').format(payment_document(source)))
+
+
+@frappe.whitelist()
+def make_scheduled_payment(source_name, scheduled_due_date):
+    return make_configured_payment(source_name, scheduled_due_date).as_dict()
+
+
+def make_configured_payment(source_name, scheduled_due_date):
+    source = _current_expense(source_name)
+    source.check_permission('read')
+    if payment_document(source) == 'Journal Entry':
+        from worldshading.api.fixed_expense_journal import make_journal
+        return make_journal(source, scheduled_due_date)
+    return make_payment(source_name, scheduled_due_date)
+
+
 def make_payment(source_name, scheduled_due_date):
     source = frappe.get_doc('Fixed Expense', source_name)
     source.check_permission('read')
@@ -237,6 +278,7 @@ def make_payment(source_name, scheduled_due_date):
     source, rows, snapshot, state = _state(source_name, scheduled_due_date)
     require_approved_expense(source)
     _available(state)
+    require_payment_document(source, 'GL Payment')
     source.validate_payment_defaults()
     payment = frappe.new_doc('GL Payment')
     _set_initial_workflow(payment)
@@ -293,9 +335,9 @@ def _validate_items(doc, source):
     for row in doc.items:
         account = frappe.db.get_value('Account', row.account,
                     ['company', 'root_type', 'disabled', 'is_group', 'account_currency'], as_dict=True)
-        if (not account or account.company != source.company or account.root_type != 'Expense'
+        if (not account or account.company != source.company or account.root_type not in ('Expense', 'Liability')
                 or account.disabled or account.is_group or account.account_currency != currency):
-            frappe.throw(_('Select enabled company-currency expense accounts.'))
+            frappe.throw(_('Select enabled company-currency expense or liability accounts.'))
         if row.template_type != 'Purchase Taxes and Charges Template' or not row.tax_template:
             frappe.throw(_('Select a Purchase Tax Template on each Account row.'))
         tax = get_tax_details(source.company, currency, row.tax_template)
@@ -328,9 +370,11 @@ def validate_payment(doc, method=None):
         return
     _lock_expense(doc.custom_fixed_expense)
     source, rows, snapshot, state = _state(doc.custom_fixed_expense, doc.get('custom_expense_due_date'), doc.name)
-    saved = next((r for r in rows if r.name == doc.name), None)
+    saved = next((r for r in rows if r.name == doc.name and
+                  (r.get('payment_doctype') or 'GL Payment') == 'GL Payment'), None)
     if not saved:
         require_approved_expense(source)
+        require_payment_document(source, 'GL Payment')
     if saved and doc.get('_original_modified') and str(saved.modified) != str(doc._original_modified):
         frappe.throw(_('This GL Payment changed. Reload it before saving.'), frappe.TimestampMismatchError)
     source.check_permission('read')
@@ -342,11 +386,17 @@ def validate_payment(doc, method=None):
     doc.custom_next_balance_due_date = old.custom_next_balance_due_date if old else None
     validate_account_mapping(doc.items, snapshot)
     _validate_items(doc, source)
-    if doc.total_amount <= 0:
+    apply_adjustment(doc, snapshot, state, doc.total_amount)
+    _set_initial_workflow(doc)
+    doc.flags.valid_fixed_expense_payment = True
+
+
+def apply_adjustment(doc, snapshot, state, total):
+    if total <= 0:
         frappe.throw(_('Enter a payment amount greater than zero.'))
-    difference = flt(doc.total_amount - state['remaining'], snapshot['precision'])
+    difference = flt(total - state['remaining'], snapshot['precision'])
     variable = snapshot.get('amount_type') == 'Variable'
-    exchange_adjustment = within_exchange_tolerance(snapshot, doc.total_amount, state['remaining'])
+    exchange_adjustment = within_exchange_tolerance(snapshot, total, state['remaining'])
     if variable:
         doc.custom_close_remaining_balance = 0
         doc.custom_next_balance_due_date = None
@@ -364,8 +414,6 @@ def validate_payment(doc, method=None):
         doc.custom_next_balance_due_date = next_balance_date(doc.custom_expense_due_date, doc.posting_date, nowdate())
     elif cint(doc.docstatus) == 1:
         doc.custom_next_balance_due_date = None
-    _set_initial_workflow(doc)
-    doc.flags.valid_fixed_expense_payment = True
 
 
 def _set_initial_workflow(doc):
@@ -391,7 +439,7 @@ def before_cancel(doc, method=None):
     rows = _payments(doc.custom_fixed_expense, doc.custom_expense_due_date)
     seen = False
     for row in rows:
-        if row.name == doc.name:
+        if row.name == doc.name and (row.get('payment_doctype') or 'GL Payment') == doc.doctype:
             seen = True
         elif seen and cint(row.docstatus) != 2:
             frappe.throw(_('Cancel later payments for this expense due date first: {0}').format(row.name))
@@ -421,10 +469,14 @@ def validate_master(doc, method=None):
     if doc.get('_original_modified') and str(old.modified) != str(doc._original_modified):
         frappe.throw(_('This Fixed Expense changed. Reload it before saving.'), frappe.TimestampMismatchError)
     validate_expense_workflow(doc, old)
-    if any(str(doc.get(f) or '') != str(old.get(f) or '') for f in ('company', 'currency', 'first_due_date', 'billing_frequency')):
-        if frappe.db.sql('select name from `tabGL Payment` where custom_fixed_expense=%s '
-                         'and custom_expense_due_date is not null limit 1 for update', (doc.name,)):
-            frappe.throw(_('This expense has payment history. Create a new Fixed Expense to change its company, currency or renewal schedule.'))
+    if (payment_document(doc) != payment_document(old) or
+            any(str(doc.get(f) or '') != str(old.get(f) or '') for f in
+                ('company', 'currency', 'first_due_date', 'billing_frequency'))):
+        for doctype in payment_history_types():
+            if frappe.db.sql('select name from `tab{0}` where custom_fixed_expense=%s '
+                             'and custom_expense_due_date is not null limit 1 for update'.format(doctype),
+                             (doc.name,)):
+                frappe.throw(_('This expense has payment history. Its payment document, company, currency and renewal schedule cannot be changed.'))
 
 
 def _due_candidates(today):
@@ -436,11 +488,12 @@ def _due_candidates(today):
         approved.add(source.name)
         for dt in due_dates(source.first_due_date, source.billing_frequency, source.start_date, through, source.end_date):
             candidates.add((source.name, str(dt)))
-    for row in frappe.get_all('GL Payment', filters={'docstatus': 1,
-                         'custom_next_balance_due_date': ['<=', through], 'custom_fixed_expense': ['is', 'set']},
-                         fields=['custom_fixed_expense', 'custom_expense_due_date']):
-        if row.custom_expense_due_date and row.custom_fixed_expense in approved:
-            candidates.add((row.custom_fixed_expense, str(row.custom_expense_due_date)))
+    for doctype in payment_history_types():
+        for row in frappe.get_all(doctype, filters={'docstatus': 1,
+                             'custom_next_balance_due_date': ['<=', through], 'custom_fixed_expense': ['is', 'set']},
+                             fields=['custom_fixed_expense', 'custom_expense_due_date']):
+            if row.custom_expense_due_date and row.custom_fixed_expense in approved:
+                candidates.add((row.custom_fixed_expense, str(row.custom_expense_due_date)))
     return sorted(candidates)
 
 
@@ -466,7 +519,7 @@ def create_due_payments():
             _lock_expense(source_name)
             source, rows, snapshot, state = _state(source_name, scheduled_date)
             if _auto_eligible(rows, snapshot, through):
-                payment = make_payment(source_name, scheduled_date)
+                payment = make_configured_payment(source_name, scheduled_date)
                 payment.insert()
             frappe.db.commit()
         except Exception:
@@ -483,10 +536,10 @@ def preview_due_payments(today=None):
             _lock_expense(source_name)
             source, rows, snapshot, state = _state(source_name, scheduled_date)
             if _auto_eligible(rows, snapshot, through):
-                payment = make_payment(source_name, scheduled_date)
+                payment = make_configured_payment(source_name, scheduled_date)
                 result.append({'expense': source_name, 'due_date': scheduled_date,
-                               'amount': payment.total_amount,
-                               'ready': bool(payment.payment_account and payment.cost_center)})
+                               'amount': payment.get('total_amount') or payment.get('total_debit'),
+                               'ready': bool(payment.doctype == 'Journal Entry' or (payment.payment_account and payment.cost_center))})
         except Exception as exc:
             result.append({'expense': source_name, 'due_date': scheduled_date, 'error': str(exc)})
     return result

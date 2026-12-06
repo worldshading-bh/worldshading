@@ -212,5 +212,52 @@ class TestAccountMapping(unittest.TestCase):
                     service.validate_account_mapping(actual, {'items': [row]})
 
 
+class TestExpenseLedgerRoots(unittest.TestCase):
+    def check_accounts(self, changes):
+        from types import SimpleNamespace
+        from worldshading.worldshading.doctype.fixed_expense import fixed_expense as master
+        def record(**values):
+            obj = SimpleNamespace(**values)
+            obj.get = lambda key: getattr(obj, key, None)
+            obj.set = lambda key, value: setattr(obj, key, value)
+            obj.precision = lambda *args: 3
+            return obj
+        account = frappe._dict(company='Company', root_type='Expense', disabled=0,
+                               is_group=0, account_currency='BHD')
+        account.update(changes)
+        row = record(idx=1, account='Ledger', tax_template='Zero',
+                     template_type='Purchase Taxes and Charges Template', net_amount=100, tax_amount=0)
+        doc = record(company='Company', currency='BHD', accounts=[row], items=[row],
+                     payment_account='Bank', cost_center='Main')
+        def lookup(doctype, name, *args, **kwargs):
+            if doctype == 'Company': return 'BHD'
+            if doctype == 'Cost Center': return frappe._dict(company='Company', is_group=0)
+            if name == 'Bank': return frappe._dict(company='Company', account_type='Bank',
+                disabled=0, is_group=0, account_currency='BHD')
+            return account
+        with patch.object(frappe, 'db', Mock(), create=True) as db, \
+             patch.object(frappe, 'throw', side_effect=ValueError), \
+             patch.object(master, 'get_tax_details', return_value={'rate': 0, 'account_head': 'VAT'}):
+            db.get_value.side_effect = lookup
+            for validate in [lambda: master.FixedExpense.validate_accounts(doc),
+                             lambda: service._validate_items(doc, doc)]:
+                if changes.get('root_type') in ('Expense', 'Liability') and len(changes) == 1:
+                    validate()
+                    self.assertEqual(row.total_amount, 100)
+                else:
+                    with self.assertRaises(ValueError): validate()
+
+    def test_expense_and_liability_allowed(self):
+        for root in ('Expense', 'Liability'):
+            self.check_accounts({'root_type': root})
+
+    def test_other_roots_and_invalid_liability_accounts_rejected(self):
+        for root in ('Asset', 'Income', 'Equity'):
+            self.check_accounts({'root_type': root})
+        for changes in [{'company': 'Other'}, {'disabled': 1}, {'is_group': 1}, {'account_currency': 'USD'}]:
+            changes['root_type'] = 'Liability'
+            self.check_accounts(changes)
+
+
 if __name__ == '__main__':
     unittest.main()

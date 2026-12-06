@@ -781,7 +781,28 @@ class Sources(object):
                     paid += money(glp.total_amount)
                 else:
                     pending.append(glp)
-            schedule = [dict(date=d, amount=amount) for d in history]
+            journal_paid = defaultdict(lambda: money(0))
+            journal_closed = set()
+            if expense.get('payment_document') == 'Journal Entry':
+                journal_states = None
+                for journal in self.documents('Journal Entry', {'custom_fixed_expense': expense.name,
+                        'docstatus': ['!=', 2]}):
+                    if not journal.get('custom_expense_due_date'):
+                        continue
+                    due = as_date(journal.custom_expense_due_date)
+                    posting = as_date(journal.posting_date)
+                    recognized = journal.docstatus == 1 and posting <= self.end
+                    if journal.docstatus == 0 and posting <= self.end:
+                        if journal_states is None:
+                            journal_states = self.journals().workflow_states()
+                        recognized = journal.workflow_state in journal_states
+                    if recognized:
+                        journal_paid[due] += money(journal.total_debit)
+                        if journal.docstatus == 1 and (journal.get('custom_close_remaining_balance')
+                                or expense.amount_type == 'Variable'):
+                            journal_closed.add(due)
+            schedule = [dict(date=d, amount=max(money(0), amount - journal_paid[d]))
+                        for d in history if d not in journal_closed]
             outstanding = reconcile_installments(schedule, paid)
             # Pending payment replaces oldest unpaid occurrences up to its amount.
             planned = sum((money(p.total_amount) for p in pending), money(0))

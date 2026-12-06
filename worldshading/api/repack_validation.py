@@ -8,6 +8,10 @@ from frappe.utils import flt
 
 QUANTITY_TOLERANCE = 0.000001
 SUPPORTED_STOCK_ENTRY_TYPES = ("Repack", "Production")
+NEW_ITEM_SETUP_STATES = (
+	None, "", "Draft", "Pending Production Meeting - New Item",
+	"Add Materials for Production - New Item"
+)
 
 
 def validate_repack_quantities(doc, method=None):
@@ -17,6 +21,11 @@ def validate_repack_quantities(doc, method=None):
 		return
 
 	actual_sources, actual_targets = _get_stock_entry_quantities(doc)
+	if (stock_entry_type == "Production" and doc.get("auto_created_from_item")
+			and doc.get("docstatus") == 0 and doc.get("workflow_state") in NEW_ITEM_SETUP_STATES
+			and actual_targets and not actual_sources):
+		return
+
 	if not actual_sources or not actual_targets:
 		frappe.throw(_(
 			"A {0} Stock Entry must contain source and target items before it can be saved."

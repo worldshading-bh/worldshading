@@ -15,6 +15,8 @@ from erpnext.accounts.doctype.payment_request import payment_request as core_pay
 from erpnext.accounts.party import get_party_account
 from erpnext.accounts.utils import get_account_currency
 
+from worldshading.events.payment_request_status import _submitted_allocation
+
 
 INVALID_QUOTATION_STATUSES = ("Lost", "Expired", "Ordered", "Cancelled")
 
@@ -181,6 +183,64 @@ def create_draft_payment_request(quotation, amount, recipient_id=None):
 	})
 	payment_request.insert()
 	return {"name": payment_request.name, "reused": False}
+
+
+@frappe.whitelist()
+def make_payment_entry(docname):
+	payment_request = frappe.get_doc("Payment Request", docname)
+	if payment_request.reference_doctype != "Quotation":
+		return payment_request.create_payment_entry(submit=False).as_dict()
+
+	payment_request.check_permission("read")
+	frappe.has_permission("Payment Entry", "create", throw=True)
+	if payment_request.docstatus != 1 or payment_request.payment_request_type != "Inward":
+		frappe.throw(_("Select a submitted inward Quotation Payment Request."))
+
+	quotation = frappe.get_doc("Quotation", payment_request.reference_name)
+	if quotation.docstatus != 1 or quotation.get("quotation_to") != "Customer":
+		frappe.throw(_("Payment Request must reference a submitted customer Quotation."))
+	if quotation.party_name != payment_request.party or quotation.currency != payment_request.currency:
+		frappe.throw(_("Payment Request Customer and Currency must match the Quotation."))
+	if not frappe.get_meta("Payment Entry").has_field("quotation"):
+		frappe.throw(_("Payment Entry Quotation field is not installed."))
+
+	allocated = _submitted_allocation(payment_request)
+	if allocated is None:
+		frappe.throw(_("An existing Payment Entry currency does not match the Payment Request."))
+	precision = frappe.get_precision("Payment Request", "grand_total") or 3
+	remaining = flt(payment_request.grand_total - allocated, precision)
+	if payment_request.status == "Paid" or remaining <= 0:
+		frappe.throw(_("This Payment Request has already been paid."))
+
+	party_account = get_party_account("Customer", quotation.party_name, quotation.company)
+	party_currency = get_account_currency(party_account)
+	if party_currency != payment_request.currency:
+		frappe.throw(_("Customer receivable account currency must match the Payment Request."))
+
+	posting_date = nowdate()
+	payment_entry = frappe.new_doc("Payment Entry")
+	payment_entry.update({
+		"payment_type": "Receive",
+		"company": quotation.company,
+		"posting_date": posting_date,
+		"party_type": "Customer",
+		"party": quotation.party_name,
+		"paid_from": party_account,
+		"paid_from_account_currency": party_currency,
+		"paid_amount": remaining,
+		"paid_to": None,
+		"reference_no": payment_request.name,
+		"reference_date": posting_date,
+		"quotation": quotation.name,
+		"remarks": "Customer advance for Quotation {0} via Payment Request {1}".format(
+			quotation.name, payment_request.name
+		),
+		"references": [],
+	})
+	payment_entry.setup_party_account_field()
+	payment_entry.set_missing_values()
+	payment_entry.set_exchange_rate()
+	return payment_entry.as_dict()
 
 
 def validate_transaction_for_quotation(payment_request, txn):

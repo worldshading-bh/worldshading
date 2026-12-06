@@ -48,6 +48,7 @@
   "cost_center",
   "mode_of_payment",
   "payment_account",
+  "payment_document",
   "payment_column",
   "automatic_charge",
   "payment_method_reference",
@@ -341,6 +342,13 @@
    "fieldtype": "Link",
    "label": "Payment Method",
    "options": "Mode of Payment"
+  },
+  {
+   "default": "GL Payment",
+   "fieldname": "payment_document",
+   "fieldtype": "Select",
+   "label": "Payment Document",
+   "options": "GL Payment\nJournal Entry"
   },
   {
    "fieldname": "payment_account",

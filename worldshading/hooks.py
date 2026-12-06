@@ -65,7 +65,8 @@ doctype_calendar_js = {
 after_install = [
     "worldshading.api.fixed_expense_workflow.setup_workflow",
     "worldshading.api.bank_loan_workflow.setup_workflow",
-    "worldshading.api.bank_loan_setup.setup_payment_fields"
+    "worldshading.api.bank_loan_setup.setup_payment_fields",
+    "worldshading.api.fixed_expense_journal.setup_fields"
 ]
 
 after_migrate = [
@@ -73,6 +74,7 @@ after_migrate = [
     "worldshading.api.bank_loan_workflow.setup_workflow",
     "worldshading.api.bank_loan_setup.setup_payment_fields",
     "worldshading.api.fixed_expense_payments.ensure_payment_index",
+    "worldshading.api.fixed_expense_journal.setup_fields",
     "worldshading.api.currency_exchange.setup_ws_settings_fields"
 ]
 
@@ -314,6 +316,7 @@ doctype_js = {
 	"Item": "public/js/item_packed_dashboard.js",
 	"Purchase Receipt": "public/js/purchase_receipt.js",
 	"Purchase Order": "public/js/purchase_order_urgency.js",
+    "Payment Request": "public/js/payment_request.js",
 	"Payment Entry": [
 		"public/js/payment_entry_urgency.js",
 		"public/js/payment_entry_dashboard.js",
@@ -343,6 +346,7 @@ doctype_js = {
 
 
 override_whitelisted_methods = {
+    "erpnext.accounts.doctype.payment_request.payment_request.make_payment_entry": "worldshading.payments.quotation.make_payment_entry",
     'frappe.desk.query_report.run': 'worldshading.worldshading.report.cashflow_forecast.prepared_access.run',
     'frappe.desk.query_report.background_enqueue_run': 'worldshading.worldshading.report.cashflow_forecast.prepared_access.background_enqueue_run',
     'frappe.desk.query_report.export_query': 'worldshading.worldshading.report.cashflow_forecast.prepared_access.export_query',
@@ -579,12 +583,15 @@ doc_events = {
         "before_cancel": [
             "worldshading.worldshading.doctype.commission_payout.commission_payout.unlink_journal_entry",
             "worldshading.api.purchase_order_urgency.clear_cancelled_urgency",
-            "worldshading.api.bank_loan_payments.before_cancel"
+            "worldshading.api.bank_loan_payments.before_cancel",
+            "worldshading.api.fixed_expense_payments.before_cancel"
         ],
         "validate": ["worldshading.api.purchase_order_urgency.clear_completed_urgency",
-                     "worldshading.api.bank_loan_payments.validate_journal"],
+                     "worldshading.api.bank_loan_payments.validate_journal",
+                     "worldshading.api.fixed_expense_journal.validate_journal"],
         "before_update_after_submit": ["worldshading.api.purchase_order_urgency.clear_completed_urgency",
-                                       "worldshading.api.bank_loan_payments.protect_history"],
+                                       "worldshading.api.bank_loan_payments.protect_history",
+                                       "worldshading.api.fixed_expense_journal.protect_history"],
         "on_change": "worldshading.api.urgency_notifications.notify_urgency_change"
     }
 }

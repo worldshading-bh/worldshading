@@ -109,9 +109,9 @@ class FixedExpense(Document):
 				frappe.throw(_("Row {0}: select an Account and Tax Template (including zero VAT or out of scope where applicable).").format(row.idx))
 			account = frappe.db.get_value("Account", row.account,
 				["company", "root_type", "is_group", "disabled", "account_currency"], as_dict=1)
-			if (not account or account.company != self.company or account.root_type != "Expense"
+			if (not account or account.company != self.company or account.root_type not in ("Expense", "Liability")
 				or cint(account.is_group) or cint(account.disabled) or account.account_currency != self.company_currency):
-				frappe.throw(_("Row {0}: select an enabled, non-group expense account in company currency.").format(row.idx))
+				frappe.throw(_("Row {0}: select an enabled, non-group expense or liability account in company currency.").format(row.idx))
 			if flt(row.net_amount) < 0:
 				frappe.throw(_("Row {0}: Net Amount cannot be negative.").format(row.idx))
 			tax = get_tax_details(self.company, self.company_currency, row.tax_template)
@@ -166,8 +166,8 @@ class FixedExpense(Document):
 		)
 		if not account or account.company != self.company:
 			frappe.throw(_("Expense Ledger must belong to the selected Company."))
-		if account.root_type != "Expense" or cint(account.is_group) or cint(account.disabled):
-			frappe.throw(_("Select an enabled Expense Ledger that is not a group."))
+		if account.root_type not in ("Expense", "Liability") or cint(account.is_group) or cint(account.disabled):
+			frappe.throw(_("Select an enabled Expense or Liability Ledger that is not a group."))
 		if account.account_currency != self.currency:
 			frappe.throw(_("Expense Ledger must use company currency {0}.").format(self.currency))
 

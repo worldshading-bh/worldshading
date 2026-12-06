@@ -106,22 +106,34 @@
 		var snapshot = return_snapshot(frm.doc);
 		if (!snapshot) {
 			frm.__ws_original_return_rounding = null;
+			frm.__ws_original_return_rounding_cache = null;
 			return null;
 		}
-		var cached = frm.__ws_original_return_rounding;
-		if (cached && cached.snapshot === snapshot) {
+		// Discount calculations visit both intermediate and final totals. Retain
+		// their results instead of invalidating each other on every recalculation.
+		var cache = frm.__ws_original_return_rounding_cache;
+		if (!frm.__ws_original_return_rounding || !cache) {
+			cache = [];
+			frm.__ws_original_return_rounding_cache = cache;
+		}
+		var cached = cache.filter(function (entry) { return entry.snapshot === snapshot; })[0];
+		if (cached) {
+			frm.__ws_original_return_rounding = cached;
 			return cached.result;
 		}
 		var request = { snapshot: snapshot, result: null };
+		cache.push(request);
+		if (cache.length > 8) { cache.shift(); }
 		frm.__ws_original_return_rounding = request;
 		frappe.call({
 			method: "worldshading.api.full_return_rounding.preview_original_return_rounding",
 			args: { return_doc: snapshot },
 			callback: function (response) {
-				if (frm.__ws_original_return_rounding !== request || return_snapshot(frm.doc) !== snapshot) {
+				if (frm.__ws_original_return_rounding_cache !== cache || cache.indexOf(request) < 0) {
 					return;
 				}
 				request.result = response.message || null;
+				if (return_snapshot(frm.doc) !== snapshot) { return; }
 				if (request.result) {
 					frm.cscript.calculate_taxes_and_totals(false);
 					frm.refresh_fields();

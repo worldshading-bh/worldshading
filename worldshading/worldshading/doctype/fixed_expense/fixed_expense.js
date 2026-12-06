@@ -3,11 +3,13 @@ frappe.ui.form.on("Fixed Expense", {
 		set_expense_identity_fields(frm);
 		set_expense_workflow_fields(frm);
 		frm._expense_currency = frm.doc.currency;
+		const paymentDocument = frm.doc.payment_document || "GL Payment";
+		const createLabel = paymentDocument === "Journal Entry" ? __("Create Journal Entry") : __("Create GL Payment");
 		if (!frm.is_new() && frm.doc.workflow_state === "Approved"
-			&& frm.doc.status === "Active" && frappe.model.can_create("GL Payment")) {
-			frm.add_custom_button(__("Create GL Payment"), function () {
+			&& frm.doc.status === "Active" && frappe.model.can_create(paymentDocument)) {
+			frm.add_custom_button(createLabel, function () {
 				if (frm.is_dirty()) {
-					frappe.msgprint(__("Save the Fixed Expense before creating a GL Payment."));
+					frappe.msgprint(__("Save the Fixed Expense before creating a payment."));
 					return;
 				}
                 frappe.call({
@@ -24,19 +26,19 @@ frappe.ui.form.on("Fixed Expense", {
                             options: dates.join("\n"), default: dates[0], reqd: 1
                         }], function (values) {
                             frappe.call({
-                                method: "worldshading.worldshading.doctype.fixed_expense.fixed_expense.make_gl_payment",
+                                method: "worldshading.api.fixed_expense_payments.make_scheduled_payment",
                                 args: { source_name: frm.doc.name, scheduled_due_date: values.due_date },
                                 freeze: true,
                                 callback: function (result) {
                                     if (!result.message) return;
                                     result.message.__unsaved = 1;
-                                    frappe.model.with_doctype("GL Payment", function () {
+                                    frappe.model.with_doctype(paymentDocument, function () {
                                         const payment = frappe.model.sync(result.message)[0];
-                                        frappe.set_route("Form", "GL Payment", payment.name);
+                                        frappe.set_route("Form", paymentDocument, payment.name);
                                     });
                                 }
                             });
-                        }, __("Create GL Payment"), __("Create"));
+                        }, createLabel, __("Create"));
                     }
                 });
 			});
@@ -61,7 +63,7 @@ frappe.ui.form.on("Fixed Expense", {
 	setup: function (frm) {
 		if (frm.fields_dict.accounts) {
 			frm.set_query("account", "accounts", function () {
-				return { filters: { company: frm.doc.company, root_type: "Expense",
+				return { filters: { company: frm.doc.company, root_type: ["in", ["Expense", "Liability"]],
 					account_currency: frm.doc.company_currency, is_group: 0, disabled: 0 } };
 			});
 			frm.set_query("tax_template", "accounts", function () {

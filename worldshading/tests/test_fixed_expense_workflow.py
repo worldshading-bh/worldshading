@@ -125,7 +125,8 @@ class TestFixedExpenseWorkflow(unittest.TestCase):
                                     start_date='2026-12-01', end_date=None, billing_frequency='Monthly')]
             return [frappe._dict(custom_fixed_expense=name, custom_expense_due_date='2026-11-05')
                     for name in ['APPROVED', 'DRAFT']]
-        with patch.object(payments.frappe, 'get_all', side_effect=records):
+        with patch.object(payments.frappe, 'get_all', side_effect=records), \
+             patch.object(payments, 'payment_history_types', return_value=['GL Payment', 'Journal Entry']):
             candidates = payments._due_candidates('2026-12-03')
         self.assertEqual(candidates, [('APPROVED', '2026-11-05'), ('APPROVED', '2026-12-05')])
 

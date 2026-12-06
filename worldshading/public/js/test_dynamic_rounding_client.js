@@ -381,3 +381,42 @@ assert.strictEqual(refreshForm.doc.rounded_total, -76.100,
 frappe.call = originalCall;
 
 console.log("dynamic rounding client regression: PASS");
+
+// Discounted returns calculate pre-discount and final totals on every pass.
+// A successful preview must not turn that two-pass calculation into an AJAX loop.
+const loopRequests = [];
+frappe.sys_defaults.disable_rounded_total = 0;
+frappe.call = function (options) {
+	if (options.method.indexOf("get_dynamic_rounding_client_settings") >= 0) {
+		options.callback({ message: { enabled: true, rules: rules } });
+	} else { loopRequests.push(options); }
+};
+const loopForm = {
+	doc: { doctype: "Sales Invoice", name: "DISCOUNTED-RETURN", docstatus: 0,
+		is_return: 1, is_pos: 0, return_against: "SOURCE", grand_total: -375.095,
+		conversion_rate: 1, items: [], taxes: [] },
+	cscript: {}, refresh_fields: function () {}, add_custom_button: function () {}
+};
+global.cur_frm = loopForm;
+loopForm.cscript.frm = loopForm;
+loopForm.cscript.set_rounded_total = function () {};
+loopForm.cscript.set_in_company_currency = function (doc, fields) {
+	fields.forEach(function (field) { doc["base_" + field] = doc[field]; });
+};
+loopForm.cscript.calculate_taxes_and_totals = function () {
+	this.frm.doc.grand_total = -375.540;
+	this.set_rounded_total();
+	this.frm.doc.grand_total = -375.095;
+	this.set_rounded_total();
+};
+formHandlers["Sales Invoice"].refresh(loopForm);
+assert.strictEqual(loopRequests.length, 2);
+const loopResult = { rounded_total: -375, base_rounded_total: -375,
+	rounding_adjustment: 0.095, base_rounding_adjustment: 0.095 };
+loopRequests[0].callback({ message: null });
+loopRequests[1].callback({ message: loopResult });
+assert.strictEqual(loopRequests.length, 2, "preview response must reuse both discount calculation snapshots");
+assert.strictEqual(loopForm.doc.rounded_total, -375, "original rounding must remain applied");
+for (let i = 0; i < 10; i++) loopForm.cscript.calculate_taxes_and_totals(false);
+assert.strictEqual(loopRequests.length, 2, "unchanged recalculations must send no new requests");
+console.log("discounted return preview loop regression: PASS");

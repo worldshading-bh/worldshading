@@ -797,6 +797,16 @@
     "trigger": null,
     "unique": 0,
     "width": null
+   },
+   {
+    "description": "Use 1 for the preferred recipe, 2 for the next choice, and 0 for unassigned.",
+    "fieldname": "reorder_priority",
+    "fieldtype": "Int",
+    "in_list_view": 1,
+    "label": "Reorder Priority",
+    "parent": "Repack Production Rule",
+    "parentfield": "fields",
+    "parenttype": "DocType"
    }
   ],
   "has_web_view": 0,

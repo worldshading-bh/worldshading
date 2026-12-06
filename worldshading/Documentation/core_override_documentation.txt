@@ -1,14 +1,14 @@
 
 ======================================================================
-ERPNext Core Modification Documentation - ws overrides
+ERPNext / Frappe Core Modification Documentation - ws overrides
 ======================================================================
 
-All modifications made directly in the ERPNext core code are minimal, intentional, and controlled.
+All modifications made directly in the ERPNext or Frappe core code are minimal, intentional, and controlled.
 Each change is clearly marked using the comment tag:
 ==============
 # ws overrides
 ==============
-To quickly locate all core customizations, simply search for "ws overrides" within the ERPNext codebase.
+To quickly locate all core customizations, simply search for "ws overrides" within the ERPNext and Frappe codebases.
 This ensures transparency, easy auditing, and safer future upgrades or migrations.
 
 
@@ -206,3 +206,89 @@ before final approval.
 
 
 
+
+====
+8,
+====
+
+File Modified:
+Path: frappe-bench/apps/frappe/frappe/hooks.py
+
+Change Summary:
+Disabled only the unused Document Follow email-summary scheduler entries:
+
+    hourly:
+    # "frappe.desk.form.document_follow.send_hourly_updates",
+
+    daily:
+    # "frappe.desk.form.document_follow.send_daily_updates",
+
+    weekly_long:
+    # "frappe.desk.form.document_follow.send_weekly_updates",
+
+Reason:
+The v12 implementation processes historical follows for disabled users before
+checking notification preferences. The hourly job repeatedly timed out at 300
+seconds. At investigation, 55,996 follows belonged to two disabled users.
+World Shading does not use these email summaries. Document Follow notifications
+were separately disabled for all existing users; that setting alone does not
+prevent the old scheduler from processing existing history.
+
+Scope:
+No replacement jobs are registered. Other scheduled jobs, normal email delivery,
+WhatsApp, invoice and Delivery Note processing, and existing follow/history
+records are unchanged. This removes a known background workload; it does not
+prove that intermittent invoice submission failures are resolved.
+
+Activation:
+Pending operator action at the time of this edit. Restart services so the
+scheduler imports the edited hooks, then refresh the site cache from the bench
+folder:
+
+    bench --site erp.worldshading.com clear-cache
+
+Both app_hooks and scheduler_events are cached in this v12 installation.
+Verify the effective hourly, daily and weekly_long schedules no longer contain
+the three methods. Previously queued/running jobs may still finish. No restart,
+cache clear, migration or bench tests were run as part of this change.
+
+Verification:
+Python AST comparison confirmed that only the three requested scheduler entries
+were removed semantically. Syntax and git diff whitespace checks passed.
+
+Rollback:
+Uncomment only the three entries, then restart services and refresh the site
+cache in the same way. Restore User notification preferences separately only
+if the feature is wanted. Preserve this customization during upstream updates.
+
+Date of Change:
+2026-11-19
+
+
+====
+9,
+====
+
+File Modified
+frappe-bench/apps/erpnext/erpnext/accounts/doctype/pricing_rule/pricing_rule.py
+
+Function Modified
+apply_pricing_rule(args, doc=None)
+
+Change Summary
+Merge the FIFO serial-number result into the current item's pricing result.
+
+    Before    out[0].update(get_serial_no_for_item(args_copy))
+    After     data.update(get_serial_no_for_item(args_copy))  # ws overrides
+
+Reason
+With automatic FIFO serial selection enabled, processing a later row with a
+blank serial number could overwrite the first pricing result's row ID. On
+Sales Invoice ISA26-09879 this applied KSA0002's discount to N8010. Updating
+the current result keeps each item's pricing and serial details on its own row.
+
+Rollback
+Restore the original line above and remove this entry if the patch is reverted.
+
+Date of Change
+2026-11-30

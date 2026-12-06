@@ -10,18 +10,29 @@ frappe.ui.form.on("Sales Invoice", {
             frm.selected_workflow_action !== "Complete" &&
             frm.selected_workflow_action !== "Request Cutting"
         ) {
-            return;
+            return Promise.resolve();
         }
         // ==================================================
         // Skip Returns
         // ==================================================
         if (frm.doc.is_return) {
-            return;
+            return Promise.resolve();
         }
-        if (frm.__ws_whatsapp_pending) {
-            frappe.msgprint("WhatsApp verification is already in progress.");
+        if (frm.__ws_whatsapp_pending || frm.__ws_whatsapp_save_invoice) {
+            frappe.msgprint(frm.__ws_whatsapp_save_invoice
+                ? "Invoice " + frm.__ws_whatsapp_save_invoice + ": a save is still pending or unconfirmed. Reload this browser tab and check the invoice status before retrying."
+                : "WhatsApp verification is already in progress.");
             return Promise.reject(new Error("WhatsApp verification already in progress"));
         }
+        const invoice_name = frm.doc.name;
+        function invoice_matches() {
+            return frm.doc.doctype === "Sales Invoice" && frm.doc.name === invoice_name;
+        }
+        frm.__ws_whatsapp_assert_invoice = function () {
+            if (!invoice_matches()) {
+                throw new Error("Invoice changed while WhatsApp verification was processing: " + invoice_name);
+            }
+        };
         frm.__ws_whatsapp_pending = true;
         frappe.validated = false;
 
@@ -37,9 +48,13 @@ frappe.ui.form.on("Sales Invoice", {
 
             function finish(error, cancelled) {
                 if (settled) return;
+                if (!error && !cancelled && !invoice_matches()) {
+                    error = new Error("Invoice changed while verification was processing");
+                }
                 settled = true;
                 if (wait_timer) clearTimeout(wait_timer);
                 frm.__ws_whatsapp_pending = false;
+                delete frm.__ws_whatsapp_assert_invoice;
                 frappe.validated = !error && !cancelled;
                 if (active_dialog) {
                     active_dialog.get_primary_btn().prop("disabled", false);
@@ -49,14 +64,16 @@ frappe.ui.form.on("Sales Invoice", {
                         frappe.msgprint({
                             title: "Invoice submission stopped",
                             indicator: "red",
-                            message: "WhatsApp verification or invoice saving did not complete. " +
+                            message: "Invoice " + invoice_name + ": WhatsApp verification or invoice saving did not complete. " +
                                 "The workflow has not been continued by this attempt. " +
-                                "Check any error shown, reload the invoice to check its current status, and retry."
+                                "Check any error shown, reload this browser tab and check the original invoice status before retrying." +
+                                (!invoice_matches() ? " Another Sales Invoice was opened in this tab during processing; it has not been submitted by this attempt." : "")
                         });
                     }
                     outer_reject(error || new Error("WhatsApp verification cancelled"));
                     if (active_dialog) active_dialog.hide();
                 } else {
+                    frm.__ws_whatsapp_completed_invoice = invoice_name;
                     outer_resolve();
                 }
             }
@@ -91,18 +108,22 @@ frappe.ui.form.on("Sales Invoice", {
             // ==================================================
             function apply_whatsapp(full_number) {
                 if (settled) return Promise.reject(new Error("Verification attempt ended"));
+                if (!invoice_matches()) return Promise.reject(new Error("Invoice changed during verification"));
                 if (frm.doc.whatsapp_no === full_number && !frm.is_dirty()) {
                     return Promise.resolve();
                 }
                 start_wait_timer();
                 return Promise.resolve(frm.set_value("whatsapp_no", full_number)).then(function () {
                     if (settled) throw new Error("Verification attempt ended");
+                    frm.__ws_whatsapp_assert_invoice();
                     // v12 frm.save catches some errors internally. Use its callbacks
                     // and require an actual matching saved document in the response.
                     return new Promise(function (saved, failed) {
+                        frm.__ws_whatsapp_save_invoice = invoice_name;
                         frm.save("Save", function (r) {
+                            delete frm.__ws_whatsapp_save_invoice;
                             const doc = r && r.docs && r.docs.find(function (d) {
-                                return d.doctype === "Sales Invoice" && d.name === frm.doc.name;
+                                return d.doctype === "Sales Invoice" && d.name === invoice_name;
                             });
                             if (r && !r.exc && doc && doc.whatsapp_no === full_number && doc.docstatus === 0) {
                                 saved();
@@ -110,6 +131,7 @@ frappe.ui.form.on("Sales Invoice", {
                                 failed(new Error("Invoice save was not confirmed"));
                             }
                         }, null, function () {
+                            delete frm.__ws_whatsapp_save_invoice;
                             failed(new Error("Invoice save failed"));
                         });
                     });
@@ -226,6 +248,7 @@ frappe.ui.form.on("Sales Invoice", {
                     primary_action(values) {
                         if (processing || settled) return;
                         try {
+                        frm.__ws_whatsapp_assert_invoice();
 
                         if (!values.whatsapp_no) {
 
@@ -407,7 +430,9 @@ frappe.ui.form.on("Sales Invoice", {
 
                 active_dialog = dialog;
                 dialog.onhide = function () {
-                    if (!settled) finish(null, true);
+                    // Dismissal is cancellation only BEFORE valid confirmation.
+                    // Contact/save promises own completion once processing has started.
+                    if (!settled && !processing) finish(null, true);
                 };
                 dialog.show();
 
@@ -430,6 +455,7 @@ frappe.ui.form.on("Sales Invoice", {
 
                 .then(contact => {
 
+                    if (!invoice_matches()) { reject(new Error("Invoice changed while loading contact")); return; }
                     contact_doc = contact;
 
                     let whatsapp_row = null;
@@ -547,6 +573,14 @@ frappe.ui.form.on("Sales Invoice", {
 
         });
 
+    },
+
+    before_save: function (frm) {
+        if (frm.__ws_whatsapp_save_invoice && frm.doc.name !== frm.__ws_whatsapp_save_invoice) {
+            throw new Error("Invoice changed before save request");
+        }
+        if (frm.__ws_whatsapp_assert_invoice) frm.__ws_whatsapp_assert_invoice();
+        return Promise.resolve();
     }
 
 });

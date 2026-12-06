@@ -190,7 +190,10 @@ class Journals(object):
         for info in self.entries:
             doc = info['doc']
             fixed = getattr(s, '_fixed_expense_accounts', {})
-            if info['pending'] and any(account in fixed for account in info['counterparts']):
+            if doc.get('custom_fixed_expense') and doc.get('custom_expense_due_date'):
+                info['category'] = 'fixed_expenses'
+                info['related'].append(dict(doctype='Fixed Expense', name=doc.custom_fixed_expense))
+            elif info['pending'] and any(account in fixed for account in info['counterparts']):
                 info['notes'].append('Possible fixed-expense schedule overlap; JE has no explicit Fixed Expense link. Verify existing payment matching.')
                 for account in info['counterparts']:
                     for name in fixed.get(account, []):

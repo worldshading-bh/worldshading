@@ -35,11 +35,17 @@ class MemoryRequest(object):
 
 
 class TestProductionReorderSource(unittest.TestCase):
-    def run_reorder(self, request_type, warehouse, source, stock):
-        rule = frappe._dict({
-            "from_item": [frappe._dict(item_code="RAW", qty=1, uom="Roll")],
-            "to_item": [frappe._dict(item_code="FINISHED", qty=25, uom="Meter")]
-        })
+    def run_reorder(self, request_type, warehouse, source, stock, recipes=None):
+        recipes = recipes if recipes is not None else [("TEST-RULE", 0, "RAW")]
+        rules = {
+            name: frappe._dict(
+                name=name,
+                reorder_priority=priority,
+                from_item=[frappe._dict(item_code=item_code, qty=1, uom="Roll")],
+                to_item=[frappe._dict(item_code="FINISHED", qty=25, uom="Meter")]
+            )
+            for name, priority, item_code in recipes
+        }
 
         def get_value(doctype, name, field):
             if doctype == "Warehouse" and field == "production_source_warehouse":
@@ -52,17 +58,18 @@ class TestProductionReorderSource(unittest.TestCase):
             raise AssertionError("Unexpected database read")
 
         def get_doc(doctype, name):
-            if doctype == "Repack Production Rule" and name == "TEST-RULE":
-                return rule
+            if doctype == "Repack Production Rule":
+                return rules[name]
             if doctype == "Item" and name == "FINISHED":
                 return frappe._dict(item_name="Finished", description="Finished",
                                     item_group="Products", brand=None)
             raise AssertionError("Unexpected document read")
 
-        def get_all(doctype, filters):
+        def get_all(doctype, filters, fields=("name",)):
             self.assertEqual(doctype, "Repack Production Rule")
             self.assertEqual(filters, {"type": request_type})
-            return [frappe._dict(name="TEST-RULE")]
+            return [frappe._dict({field: rule[field] for field in fields})
+                    for rule in rules.values()]
 
         def new_doc(doctype):
             self.assertEqual(doctype, "Material Request")
@@ -127,6 +134,30 @@ class TestProductionReorderSource(unittest.TestCase):
         self.assertEqual(requests[0].items[0].warehouse, "Showroom")
         self.assertEqual(requests[0].items[0].qty, 50)
         self.assertEqual(requests[0].docstatus, 1)
+
+    def test_production_creates_batches_from_only_the_highest_priority_recipe(self):
+        recipes = [("UNASSIGNED", 0, "RAW"), ("FALLBACK", 2, "RAW-2"),
+                   ("PREFERRED", 1, "RAW-1")]
+        stock = {(item_code, "Raw Store"): 10 for _, _, item_code in recipes}
+        requests = self.run_reorder("Production", "Production Store", "Raw Store",
+                                    stock, recipes)
+        self.assertEqual([mr.from_items[0].item_code for mr in requests], ["RAW-1", "RAW-1"])
+        self.assertEqual([mr.items[0].qty for mr in requests], [25, 25])
+
+    def test_production_tries_the_next_priority_if_the_preferred_recipe_lacks_stock(self):
+        recipes = [("UNASSIGNED", 0, "RAW"), ("PREFERRED", 1, "RAW-1"),
+                   ("FALLBACK", 2, "RAW-2")]
+        stock = {("RAW", "Raw Store"): 10, ("RAW-2", "Raw Store"): 10}
+        requests = self.run_reorder("Production", "Production Store", "Raw Store",
+                                    stock, recipes)
+        self.assertEqual([mr.from_items[0].item_code for mr in requests], ["RAW-2", "RAW-2"])
+
+    def test_repack_chooses_by_rule_name_when_priorities_tie(self):
+        recipes = [("RULE-B", 0, "RAW-B"), ("RULE-A", 0, "RAW-A")]
+        stock = {("RAW-A", "Showroom"): 10, ("RAW-B", "Showroom"): 10}
+        requests = self.run_reorder("Repack", "Showroom", None, stock, recipes)
+        self.assertEqual([mr.from_items[0].item_code for mr in requests], ["RAW-A"])
+        self.assertEqual(requests[0].items[0].qty, 50)
 
 
 if __name__ == "__main__":

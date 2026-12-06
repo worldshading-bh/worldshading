@@ -29,4 +29,8 @@ for (const state of ['Draft', 'Pending Expense - Chkr', 'Pending Expense - App',
 const closed = form('Approved', 'Closed');
 events.refresh(closed);
 assert.strictEqual(closed.buttons.length, 0);
+const journal = form('Approved', 'Active');
+journal.doc.payment_document = 'Journal Entry';
+events.refresh(journal);
+assert.deepStrictEqual(journal.buttons, ['Create Journal Entry']);
 console.log('Fixed Expense workflow form checks: PASS');
