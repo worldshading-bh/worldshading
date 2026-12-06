@@ -222,7 +222,7 @@ function purchase_plan_header_formula(fieldname) {
 			"Shortage = Available Total Qty − Arrival Period Expected Sales\nA negative value means a shortage."
 		),
 		available_total_qty: __(
-			"Available Total Qty = Available Qty + Usable Repack Available + On Purchase"
+			"Available Total Qty = Available Qty + Full Converted Repack Stock + On Purchase"
 		),
 		expected_order_quantity: __(
 			"Expected Order Quantity = max(Shortage, 0) − Purchase Plan Coverage − Min\nCombined Row = Sum of individual Expected Order Quantities"
@@ -1180,6 +1180,42 @@ function purchase_plan_combined_tooltip(data, fieldname) {
 }
 
 
+function purchase_plan_available_qty_tooltip(data) {
+	if (!data || !data.item) {
+		return "";
+	}
+	var rows = data._purchase_plan_member_rows || [data];
+	if (rows.some(function (row) { return row.repack_available_details == null; })) {
+		// Earlier snapshots do not store the full repack stock breakdown.
+		return "";
+	}
+	return rows.map(function (row) {
+		var unit = row.unit || "";
+		var lines = [
+			__("{0} on hand: {1} {2}", [
+				row.item, flt(row.available_quantity).toFixed(3), unit
+			])
+		];
+		if (row.repack_available_details) {
+			lines.push(__("Repack items on hand:") + "\n" + row.repack_available_details);
+		}
+		if (row.converted_repack_available != null) {
+			lines.push(__("Converted repack stock: {0} {1}", [
+				flt(row.converted_repack_available).toFixed(3), unit
+			]));
+		}
+		lines.push(__("On Purchase: {0} {1}", [flt(row.on_purchase).toFixed(3), unit]));
+		if (row.planning_repack_available != null &&
+				flt(row.planning_repack_available) < flt(row.converted_repack_available)) {
+			lines.push(__("Repack stock counted in planning: {0} {1}", [
+				flt(row.planning_repack_available).toFixed(3), unit
+			]));
+		}
+		return lines.join("\n");
+	}).join("\n\n");
+}
+
+
 function purchase_plan_filter_signature(report) {
 	var normalize = function (value) {
 		if (Array.isArray(value)) {
@@ -1278,7 +1314,12 @@ function make_purchase_plan_combined_row(report, rows, label, combined_details) 
 		rows, "converted_repack_available"
 	);
 	var on_purchase = purchase_plan_sum_rows(rows, "on_purchase");
-	var planning_available = available_quantity + converted_available;
+	var planning_repack_available = rows.reduce(function (total, row) {
+		// Earlier snapshots only store the capped repack quantity.
+		return total + flt(row.planning_repack_available == null
+			? row.converted_repack_available : row.planning_repack_available);
+	}, 0);
+	var planning_available = available_quantity + planning_repack_available;
 	var period_expected_sales = monthly_sales * flt(
 		report.get_filter_value("months_to_arrive")
 	);
@@ -1334,7 +1375,7 @@ function make_purchase_plan_combined_row(report, rows, label, combined_details) 
 		shortage_happened: shortage,
 		minimum_purchase_qty: null,
 		reorder_quantity: null,
-		available_total_qty: planning_available + on_purchase,
+		available_total_qty: available_quantity + converted_available + on_purchase,
 		expected_order_quantity: expected_order_quantity,
 		rfq_order_quantity: rfq_order_quantity,
 		priority_month: monthly_sales > 0
@@ -2402,6 +2443,9 @@ frappe.query_reports["Purchase Plan"] = {
 			: column;
 		value = default_formatter(value, row, display_column, data);
 		var cell_tooltip = purchase_plan_combined_tooltip(data, column.fieldname);
+		if (column.fieldname === "available_total_qty") {
+			cell_tooltip = purchase_plan_available_qty_tooltip(data) || cell_tooltip;
+		}
 		if (column.fieldname == "monthy_sales" && data &&
 				data.sales_history_months != null) {
 			var history_months = flt(data.sales_history_months);

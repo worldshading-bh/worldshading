@@ -932,6 +932,12 @@ def get_columns(filters, pricing_context):
 			'label': _('Sales History Months'),
 			'fieldtype': 'Float',
 			'hidden': 1
+		},
+		{
+			'fieldname': 'repack_available_details',
+			'label': _('Repack Stock Breakdown'),
+			'fieldtype': 'Data',
+			'hidden': 1
 		}
 
 	])
@@ -1262,9 +1268,12 @@ def get_data(filters, pricing_context):
 		converted_repack_demand = converted_repack_values.get(
 			'demand_by_source', {}
 		).get(item.item_code, 0)
-		raw_converted_repack_available = converted_repack_values.get(
+		converted_repack_available = converted_repack_values.get(
 			'available_by_source', {}
 		).get(item.item_code, 0)
+		repack_available_details = converted_repack_values[
+			'available_details_by_source'
+		].get(item.item_code, '')
 		repack_demand_from = converted_repack_values.get(
 			'detail_by_source', {}
 		).get(item.item_code, '')
@@ -1290,24 +1299,10 @@ def get_data(filters, pricing_context):
 			filters.start_date, filters.end_date, first_demand_dates.get(item.item_code)
 		)
 		monthly_sales = int(expected_sales) / sales_history_months if sales_history_months else 0
-		converted_expected_sales = converted_repack_demand \
-			+ (converted_repack_demand * float(filters.percentage) / 100)
-		converted_monthly_sales = (
-			converted_expected_sales / sales_history_months if sales_history_months else 0
-		)
-		converted_planning_requirement = converted_monthly_sales * (
-			float(filters.months_to_arrive)
-			+ float(filters.minimum_months)
-			+ float(filters.minimum_stock_months)
-		)
-		converted_repack_available = min(
-			raw_converted_repack_available,
-			max(converted_planning_requirement, 0)
-		)
-		planning_available_qty = available_qty + converted_repack_available
+		available_total_qty = available_qty + converted_repack_available + on_purchase
 		annual_sales = monthly_sales * 12
 		period_expected_sales = monthly_sales * float(filters.months_to_arrive)
-		shortage_happened = (planning_available_qty + on_purchase) - period_expected_sales
+		shortage_happened = available_total_qty - period_expected_sales
 		purchase_coverage_qty = round_whole_qty(
 			monthly_sales * float(filters.minimum_months)
 		)
@@ -1322,7 +1317,7 @@ def get_data(filters, pricing_context):
 		)
 		if cint(filters.get('purchase_required_only')) and expected_order_quantity >= 0:
 			continue
-		priority_month = (planning_available_qty + on_purchase) / monthly_sales if monthly_sales > 0 else 0
+		priority_month = available_total_qty / monthly_sales if monthly_sales > 0 else 0
 		pricing_values = supplier_costs_by_item.get(item.item_code, {})
 		selling_price = selling_prices_by_item.get(item.item_code)
 		last_purchase_cost = pricing_values.get('last_purchase_cost')
@@ -1363,7 +1358,8 @@ def get_data(filters, pricing_context):
 			on_purchase, on_purchase_po,
 			monthly_sales, annual_sales, period_expected_sales,
 			shortage_happened, minimum_purchase_qty, reorder_quantity,
-			planning_available_qty + on_purchase, expected_order_quantity,
+			available_total_qty,
+			expected_order_quantity,
 			rfq_order_quantity,
 			priority_month, pricing_values.get('suppliers', ''), last_purchase_cost,
 			total_cost, selling_price, total_selling_price,
@@ -1372,7 +1368,8 @@ def get_data(filters, pricing_context):
 			last_purchase_detail.get('voucher_type', ''),
 			last_purchase_detail.get('voucher_no', ''),
 			last_sales_detail.get('voucher_type', ''),
-			last_sales_detail.get('voucher_no', ''), sales_history_months
+			last_sales_detail.get('voucher_no', ''), sales_history_months,
+			repack_available_details
 		])
 		data.append(row)
 
@@ -1454,12 +1451,12 @@ def get_repack_context(filtered_item_codes):
 	source_rows = frappe.get_all(
 		'Source Item',
 		filters={'parent': ['in', rule_names]},
-		fields=['parent', 'item_code', 'qty']
+		fields=['parent', 'item_code', 'qty', 'uom']
 	)
 	target_rows = frappe.get_all(
 		'Target Item',
 		filters={'parent': ['in', rule_names]},
-		fields=['parent', 'item_code', 'qty']
+		fields=['parent', 'item_code', 'qty', 'uom']
 	)
 	sources_by_rule = {}
 	targets_by_rule = {}
@@ -1476,6 +1473,12 @@ def get_repack_context(filtered_item_codes):
 			frappe.throw(_(
 				'Repack Production Rule {0} must have at least one source and one target.'
 			).format(rule_name))
+
+		# Roll-to-roll corrections are valid for Stock Entries but do not
+		# make one purchasing item a planning source for another.
+		if all((row.get('uom') or '').strip().lower() == 'roll'
+				for row in sources + targets):
+			continue
 
 		mapped_sources = []
 		for source in sources:
@@ -1747,7 +1750,7 @@ def get_converted_repack_values(item_codes, repack_rules, total_sales_by_item,
 
 	demand_by_source, origins_by_source = convert_repack_batch_values(
 		direct_demand_by_item, repack_rules or [])
-	available_by_source, unused_origins = convert_repack_batch_values(
+	available_by_source, available_origins_by_source = convert_repack_batch_values(
 		direct_available_by_item, repack_rules or [])
 
 	item_rows = frappe.get_all(
@@ -1756,6 +1759,18 @@ def get_converted_repack_values(item_codes, repack_rules, total_sales_by_item,
 		fields=['item_code', 'stock_uom']
 	)
 	uom_by_item = dict((row.item_code, row.stock_uom or '') for row in item_rows)
+	available_details_by_source = {
+		source_item: '\n'.join(
+			_('{0}: {1:.3f} {2}').format(
+				origin_item, direct_available_by_item[origin_item],
+				uom_by_item.get(origin_item, '')
+			)
+			for origin_item in sorted(origin_items)
+			if origin_item != source_item
+		)
+		for source_item, origin_items in available_origins_by_source.items()
+		if available_by_source.get(source_item)
+	}
 	detail_by_source = {}
 	for source_item, origin_items in origins_by_source.items():
 		if not demand_by_source.get(source_item):
@@ -1781,6 +1796,7 @@ def get_converted_repack_values(item_codes, repack_rules, total_sales_by_item,
 			for source_item, value in demand_by_source.items()
 		),
 		'available_by_source': available_by_source,
+		'available_details_by_source': available_details_by_source,
 		'detail_by_source': detail_by_source
 	}
 
