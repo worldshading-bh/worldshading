@@ -2,7 +2,9 @@
 # For license information, please see license.txt
 
 
+import json
 import math
+from uuid import uuid4
 
 import frappe
 from frappe import _
@@ -45,6 +47,132 @@ def validate_numeric_filter(filters, fieldname, label):
 def round_whole_qty(value):
 	value = flt(value)
 	return int(value + 0.5) if value >= 0 else -int(abs(value) + 0.5)
+
+
+_LAYOUT_PARENT = '__purchase_plan'
+_LAYOUT_KEY = 'shared_column_layouts'
+_LAYOUT_LIMIT = 10
+
+
+def _check_shared_layout_permission(write=False):
+	from frappe.desk.query_report import get_report_doc
+
+	get_report_doc('Purchase Plan')
+	if write and frappe.session.user != 'Administrator' and not (
+			{'Accounts Manager', 'System Manager'}.intersection(frappe.get_roles())):
+		frappe.throw(_('Only Accounts Managers and System Managers can change shared layouts.'),
+			frappe.PermissionError)
+
+
+def _read_shared_layouts(data):
+	if not data:
+		return []
+	layouts = json.loads(data)
+	if not isinstance(layouts, list):
+		frappe.throw(_('The saved Purchase Plan layouts could not be read.'))
+	return layouts
+
+
+def _lock_shared_layouts():
+	# Serialize writers on an existing row, including the first save when
+	# there is no preference row yet. Locking reads see the latest revision.
+	if not frappe.db.sql("""
+		SELECT name FROM `tabReport` WHERE name = %s FOR UPDATE
+	""", ('Purchase Plan',)):
+		frappe.throw(_('Purchase Plan report was not found.'))
+	rows = frappe.db.sql("""
+		SELECT name, defvalue FROM `tabDefaultValue`
+		WHERE parent = %s AND defkey = %s FOR UPDATE
+	""", (_LAYOUT_PARENT, _LAYOUT_KEY))
+	if rows:
+		return rows[0][0], _read_shared_layouts(rows[0][1])
+	return None, []
+
+
+def _write_shared_layouts(record_name, layouts):
+	data = json.dumps(layouts, separators=(',', ':'))
+	if record_name:
+		frappe.db.set_value('DefaultValue', record_name, 'defvalue', data)
+	else:
+		frappe.defaults.add_default(_LAYOUT_KEY, data, _LAYOUT_PARENT)
+
+
+def _shared_layout_name(name):
+	name = name.strip() if isinstance(name, str) else ''
+	if not name or len(name) > 80:
+		frappe.throw(_('Enter a layout name between 1 and 80 characters.'))
+	return name
+
+
+def _validated_shared_layout(layout):
+	if isinstance(layout, str):
+		layout = frappe.parse_json(layout)
+	if not isinstance(layout, dict):
+		frappe.throw(_('Invalid column layout.'))
+	columns = get_columns(frappe._dict(include_repack_to_parent=1,
+		include_out_of_stock_sales=1), frappe._dict())
+	fields = {
+		column['fieldname'] for column in columns
+		if not column.get('hidden')
+	}
+	movable_fields = fields - {'item'}
+	result = {}
+	for key in ('pins', 'order'):
+		values = layout.get(key)
+		if not isinstance(values, list) or len(values) > len(movable_fields) or any(
+				not isinstance(field, str) or field not in movable_fields for field in values):
+			frappe.throw(_('The layout contains invalid Purchase Plan columns.'))
+		result[key] = list(dict.fromkeys(values))
+	widths = layout.get('widths', {})
+	if not isinstance(widths, dict) or any(
+			field not in fields or type(width) is not int or not 1 <= width <= 4096
+			for field, width in widths.items()):
+		frappe.throw(_('The layout contains invalid Purchase Plan column widths.'))
+	result['widths'] = widths
+	return result
+
+
+@frappe.whitelist()
+def get_purchase_plan_shared_layouts():
+	_check_shared_layout_permission()
+	return _read_shared_layouts(frappe.db.get_value('DefaultValue',
+		{'parent': _LAYOUT_PARENT, 'defkey': _LAYOUT_KEY}, 'defvalue'))
+
+
+@frappe.whitelist(methods=['POST'])
+def save_purchase_plan_shared_layout(name, layout, revision=None):
+	_check_shared_layout_permission(write=True)
+	name = _shared_layout_name(name)
+	template = _validated_shared_layout(layout)
+	template.update(name=name, revision=uuid4().hex)
+	record_name, layouts = _lock_shared_layouts()
+	for index, saved in enumerate(layouts):
+		if saved['name'].casefold() == name.casefold():
+			if saved['revision'] != revision:
+				frappe.throw(_('This name is already in use or the layout changed. Reopen the layout menu and try again.'))
+			layouts[index] = template
+			break
+	else:
+		if revision:
+			frappe.throw(_('This layout was deleted. Reopen the layout menu and try again.'))
+		if len(layouts) >= _LAYOUT_LIMIT:
+			frappe.throw(_('You can save up to 10 shared layouts. Delete one or replace an existing layout.'))
+		layouts.append(template)
+	_write_shared_layouts(record_name, layouts)
+	return template
+
+
+@frappe.whitelist(methods=['POST'])
+def delete_purchase_plan_shared_layout(name, revision):
+	_check_shared_layout_permission(write=True)
+	name = _shared_layout_name(name)
+	record_name, layouts = _lock_shared_layouts()
+	for index, saved in enumerate(layouts):
+		if saved['name'].casefold() == name.casefold() and saved['revision'] == revision:
+			layouts.pop(index)
+			_write_shared_layouts(record_name, layouts)
+			return
+	frappe.throw(_('This layout was changed or deleted. Reopen the layout menu and try again.'))
 
 
 def get_rfq_report_filter_log(report_filters):
