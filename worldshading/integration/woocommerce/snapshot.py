@@ -3,11 +3,14 @@ from collections import defaultdict
 import frappe
 from .inventory import stock_warehouses
 from .item_links import item_workflow_state_field
+from .b2b import b2b_price_list
 
 
 class Snapshot:
     def __init__(self,mappings,config):
         self._items={};self._bins=defaultdict(list);self._prices=defaultdict(list);self._drafts={}
+        self.b2b_list = None
+        self._b2b_prices = defaultdict(list)
         self.workflow_state_field = item_workflow_state_field()
         codes=sorted(set(row['item_code'] for row in mappings))
         if not codes:return
@@ -33,6 +36,10 @@ class Snapshot:
         if priced:
             for row in frappe.get_all('Item Price',filters={'item_code':['in',priced],'price_list':config.price_list},fields=['*']):
                 self._prices[row.item_code].append(row)
+        self.b2b_list = b2b_price_list(config)
+        if self.b2b_list:
+            for row in frappe.get_all('Item Price',filters={'item_code':['in',codes],'price_list':self.b2b_list},fields=['*']):
+                self._b2b_prices[row.item_code].append(row)
 
     def item(self,code):
         if code not in self._items:raise ValueError('Mapped ERP Item no longer exists: '+str(code))
@@ -40,4 +47,5 @@ class Snapshot:
 
     def bins(self,code):return self._bins[code]
     def prices(self,code):return self._prices[code]
+    def b2b_prices(self,code):return self._b2b_prices[code]
     def drafts(self,code):return self._drafts.get(code,0)

@@ -18,6 +18,8 @@ class WSWooCommerceSettings(Document):
         prices = frappe.db.get_value('Price List', self.price_list, ['currency','selling','enabled'], as_dict=True)
         if not prices or not prices.selling or not prices.enabled or prices.currency != self.currency:
             frappe.throw('Choose an enabled selling price list in the connector currency')
+        from worldshading.integration.woocommerce.b2b import b2b_price_list
+        b2b_price_list(self)
         if frappe.db.get_value('Company', self.company, 'default_currency') != self.currency:
             frappe.throw('This connector requires company and Woo store currencies to match')
         for field in ['tax_account','shipping_account','fee_account']:

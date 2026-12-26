@@ -6,6 +6,55 @@ from test_item_links import Doc
 
 
 class SyncTests(unittest.TestCase):
+    def test_b2b_exports_only_private_metadata_on_stock_only_variation(self):
+        self.config.sync_b2b_prices = 1
+        self.config.b2b_price_list = 'Trade'
+        self.config.price_list = 'Public'
+        self.frappe.db.get_value.return_value = Doc(currency='BHD',enabled=1,selling=1,only_for_verified_customers=1)
+        self.frappe.get_doc.return_value = Doc(name='A',stock_uom='Each',uoms=[],is_sales_item=1,is_stock_item=0)
+        def prices(doctype, **kwargs):
+            self.assertEqual(doctype, 'Item Price')
+            self.assertEqual(kwargs['filters']['price_list'], 'Trade')
+            return [Doc(currency='BHD',uom='Each',price_list_rate=12)]
+        self.frappe.get_all.side_effect = prices
+        mapping = dict(name='link',item_code='A',product_id=10,variation_id=11,sku='A',
+                       sale_uom='Each',sync_stock=1,sync_price=0)
+        current = dict(sku='A',regular_price='20',manage_stock=False,stock_status='instock',backorders='no',
+                       meta_data=[dict(id=4,key='_ws_b2b_price',value='10'),dict(id=5,key='other',value='keep')])
+        client = Mock()
+        client.get.side_effect = [current,dict(current,meta_data=[dict(id=4,key='_ws_b2b_price',value='12.000')])]
+        self.assertEqual(self.sync.sync_product(mapping,self.config,client)['status'],'Updated')
+        client.put.assert_called_once_with('products/10/variations/11',
+            {'meta_data':[{'id':4,'key':'_ws_b2b_price','value':'12.000'}]})
+        self.assertNotIn('_ws_b2b_price',self.common.log.call_args[0][4])
+
+    def test_missing_b2b_price_leaves_metadata_alone_and_updates_stock(self):
+        self.config.sync_b2b_prices = 1
+        self.config.b2b_price_list = 'Trade'
+        self.config.price_list = 'Public'
+        self.frappe.db.get_value.return_value = Doc(currency='BHD',enabled=1,selling=1,only_for_verified_customers=1)
+        self.frappe.get_doc.return_value = Doc(name='A',stock_uom='Each',uoms=[],is_sales_item=1,is_stock_item=0)
+        mapping = dict(name='link',item_code='A',product_id=10,sku='A',
+                       sale_uom='Each',sync_stock=1,sync_price=0)
+        current = dict(sku='A',type='simple',manage_stock=False,stock_status='outofstock',backorders='no',
+                       meta_data=[dict(id=4,key='_ws_b2b_price',value='10')])
+        client = Mock()
+        client.get.side_effect = [current,dict(current,stock_status='instock')]
+        self.assertEqual(self.sync.sync_product(mapping,self.config,client)['status'],'Updated')
+        client.put.assert_called_once_with('products/10',{'stock_status':'instock'})
+
+    def test_b2b_export_rejects_unrestricted_price_list_before_writing(self):
+        self.config.sync_b2b_prices = 1
+        self.config.b2b_price_list = 'Trade'
+        self.config.price_list = 'Public'
+        self.frappe.db.get_value.return_value = Doc(currency='BHD',enabled=1,selling=1,only_for_verified_customers=0)
+        self.frappe.get_doc.return_value = Doc(name='A',stock_uom='Each',uoms=[],is_sales_item=1)
+        mapping = dict(name='link',item_code='A',product_id=10,sku='A',
+                       sale_uom='Each',sync_stock=1,sync_price=0)
+        client = Mock()
+        self.assertEqual(self.sync.sync_product(mapping,self.config,client)['status'],'Failed')
+        client.put.assert_not_called()
+
     def test_missing_or_ambiguous_price_does_not_block_stock(self):
         mapping = dict(name='link', item_code='A', product_id=10, sku='SKU',
                        sale_uom='Each', sync_stock=1, sync_price=1, clear_sale_price=1)

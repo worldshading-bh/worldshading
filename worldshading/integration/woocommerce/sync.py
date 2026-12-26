@@ -10,6 +10,7 @@ from .common import SETTINGS, MAP, ORDER, settings, mappings, log, lock, start_o
 from .item_links import AwaitingItemApproval, get_mapping, item_workflow_state_field, normalize
 from .stock_holds import stock_holds, stock_orders
 from .inventory import stock_warehouses
+from .b2b import B2B_PRICE_KEY, b2b_enabled, b2b_metadata, b2b_price_list, b2b_value
 
 
 def draft_hold(item_code, warehouses):
@@ -25,8 +26,12 @@ def draft_hold(item_code, warehouses):
 def regular_price(item, mapping, config, snapshot=None):
     prices = (snapshot.prices(item.name) if snapshot is not None else
               frappe.get_all('Item Price',filters={'item_code':item.name,'price_list':config.price_list},fields=['*']))
+    return select_price(prices,item,mapping,config.currency)
+
+
+def select_price(prices,item,mapping,currency):
     date = today()
-    prices = [p for p in prices if p.currency==config.currency and not p.get('customer') and not p.get('supplier')
+    prices = [p for p in prices if p.currency==currency and not p.get('customer') and not p.get('supplier')
               and not p.get('batch_no') and (not p.valid_from or str(p.valid_from)<=date)
               and (not p.valid_upto or str(p.valid_upto)>=date)]
     return d.choose_price(prices,mapping['sale_uom'],item.stock_uom,mapping['conversion_factor'])
@@ -51,6 +56,14 @@ def product_payload(mapping, config, snapshot=None):
             pass
         else:
             if mapping['clear_sale_price']: payload['sale_price']=''
+    if b2b_enabled(config):
+        price_list = snapshot.b2b_list if snapshot is not None else b2b_price_list(config)
+        prices = (snapshot.b2b_prices(item.name) if snapshot is not None else
+                  frappe.get_all('Item Price',filters={'item_code':item.name,'price_list':price_list},fields=['*']))
+        try:
+            payload[B2B_PRICE_KEY] = select_price(prices,item,mapping,config.currency)
+        except ValueError:
+            pass
     if mapping['sync_stock']:
         payload['manage_stock']=bool(item.is_stock_item)
         if item.is_stock_item:
@@ -78,41 +91,51 @@ def sync_product(mapping, config=None, client=None, holds=None, context=None):
                 log('Stock hold',mapping['item_code'],'Skipped','Stock held for orders requiring review: '+', '.join(blocked),
                     {'orders':blocked},item_link=mapping['name'])
             effective=dict(mapping, sync_stock=0) if blocked else mapping
-            if blocked and not mapping.get('sync_price'):
+            if blocked and not (mapping.get('sync_price') or b2b_enabled(config)):
                 frappe.db.commit()
                 return dict(item_code=mapping['item_code'],status='Stock Held',payload={},stock_blocked=len(blocked),stock_orders=blocked)
             payload=product_payload(effective,config)
-            if not payload and effective.get('sync_price'):
-                log('Product sync',mapping['item_code'],'Skipped',PRICE_SKIPPED,item_link=mapping['name'])
+            if not payload and (effective.get('sync_price') or b2b_enabled(config)):
+                message = PRICE_SKIPPED if effective.get('sync_price') else 'No unique valid B2B price; Woo B2B price unchanged'
+                log('Product sync',mapping['item_code'],'Skipped',message,item_link=mapping['name'])
                 frappe.db.commit()
                 return dict(item_code=mapping['item_code'],status='Unchanged',payload={},price_skipped=True)
-            if 'regular_price' in payload and not (context is not None and context.get('price_configuration_checked')):
+            if ('regular_price' in payload or B2B_PRICE_KEY in payload) and not (context is not None and context.get('price_configuration_checked')):
                 check_price_configuration(client,config.currency)
                 if context is not None:context['price_configuration_checked']=True
             endpoint=product_endpoint(mapping)
-            before=client.get(endpoint)
+            before=read_product(client,endpoint,b2b_enabled(config))
             validate_product_identity(mapping,before)
             if effective.get('sync_stock'):
                 # Check recent ERP changes and webhook holds after the remote read.
                 blocked=stock_orders(mapping['item_code'], stock_holds() if holds is None else holds)
-                if blocked and not mapping.get('sync_price'):
+                if blocked and not (mapping.get('sync_price') or b2b_enabled(config)):
                     frappe.db.commit()
                     return dict(item_code=mapping['item_code'],status='Stock Held',payload={},stock_blocked=len(blocked),stock_orders=blocked)
                 payload=product_payload(dict(mapping,sync_stock=0) if blocked else mapping,config)
             changed=changed_fields(before,payload)
             if changed:
-                client.put(endpoint,{key:payload[key] for key in changed})
-            after=client.get(endpoint) if changed else before
+                update = {key:payload[key] for key in changed if key != B2B_PRICE_KEY}
+                if B2B_PRICE_KEY in changed:
+                    old = b2b_metadata(before)
+                    meta = dict(key=B2B_PRICE_KEY,value=payload[B2B_PRICE_KEY])
+                    if old:
+                        meta['id'] = old['id']
+                    update['meta_data'] = [meta]
+                client.put(endpoint,update)
+            after=read_product(client,endpoint,b2b_enabled(config)) if changed else before
             for key,value in payload.items():
-                actual=after.get(key)
-                if key=='regular_price': actual=d.money(actual)
+                actual=product_value(after,key)
                 if actual!=value:
                     raise ValueError('Woo readback did not confirm '+key)
             message='Verified Woo readback' if changed else 'Already matches ERP'
             if blocked: message+=' (stock held for orders '+', '.join(blocked)+')'
             price_skipped = bool(mapping.get('sync_price') and 'regular_price' not in payload)
             if price_skipped:message+='; '+PRICE_SKIPPED
-            log('Product sync',mapping['item_code'],'Success' if changed else 'Skipped',message,payload,item_link=mapping['name'])
+            if b2b_enabled(config) and B2B_PRICE_KEY not in payload:
+                message+='; no unique valid B2B price; Woo B2B price unchanged'
+            log('Product sync',mapping['item_code'],'Success' if changed else 'Skipped',message,
+                {key:value for key,value in payload.items() if key != B2B_PRICE_KEY},item_link=mapping['name'])
             frappe.db.commit()
             return dict(item_code=mapping['item_code'],status='Updated' if changed else 'Unchanged',payload=payload,
                         stock_blocked=len(blocked),stock_orders=blocked,price_skipped=price_skipped)
@@ -138,9 +161,19 @@ def validate_product_identity(mapping, product):
 
 
 def changed_fields(current, expected):
-    return sorted(key for key,value in expected.items()
-                  if (d.money(current.get(key))!=d.money(value) if key=='regular_price'
-                      else current.get(key)!=value))
+    return sorted(key for key,value in expected.items() if product_value(current,key)!=value)
+
+
+def product_value(product,key):
+    if key == B2B_PRICE_KEY:
+        return b2b_value(product)
+    if key == 'regular_price':
+        return d.money(product.get(key))
+    return product.get(key)
+
+
+def read_product(client,endpoint,private):
+    return client.get(endpoint,{'context':'edit'}) if private else client.get(endpoint)
 
 
 def preview_product(mapping, config=None, client=None):
@@ -150,8 +183,8 @@ def preview_product(mapping, config=None, client=None):
     if isinstance(mapping,str):
         mapping=get_mapping(mapping)
     expected=product_payload(mapping,config)
-    if 'regular_price' in expected:check_price_configuration(client,config.currency)
-    product=client.get(product_endpoint(mapping))
+    if 'regular_price' in expected or B2B_PRICE_KEY in expected:check_price_configuration(client,config.currency)
+    product=read_product(client,product_endpoint(mapping),b2b_enabled(config))
     validate_product_identity(mapping,product)
     product_url=product.get('permalink') or ''
     try:
@@ -165,7 +198,7 @@ def preview_product(mapping, config=None, client=None):
     message = 'Preview only. No records were changed. Sync checks recent orders before publishing stock.'
     if mapping.get('sync_price') and 'regular_price' not in expected:
         message += ' ' + PRICE_SKIPPED + '.'
-    return dict(item_code=mapping['item_code'],product_url=product_url,current={key:product.get(key) for key in expected},
+    return dict(item_code=mapping['item_code'],product_url=product_url,current={key:product_value(product,key) for key in expected},
                 expected=expected,changed_fields=changed_fields(product,expected),stock_blocked=len(blocked),stock_orders=blocked,
                 warehouses=stock_warehouses(config) if mapping.get('sync_stock') else [],
                 message=message)

@@ -35,6 +35,8 @@ The connector refreshes ERP stock and order holds after reading the Woo product 
 
 ## Item data preservation and sync state
 
+The optional **Sync B2B Prices** switch defaults off. Select a separate enabled, verified-customer selling list in the connector currency. The connector writes only `_ws_b2b_price` as Woo product or variation metadata. Before enabling it, confirm the storefront, public APIs and caches keep this field private and verify a controlled readback with the connector credentials. Missing or ambiguous prices leave existing Woo metadata unchanged. Disabling the switch stops future B2B exports and leaves previously written metadata in Woo. Buyer verification and checkout pricing are a separate phase.
+
 Mapping writes use the native connector child controller plus Item write permission, an SQL Item row lock, a checked Item modification timestamp, connector table validation and an Item Version audit entry. Only the mapping row and Item modification metadata are written. They do not invoke full Item.save, so missing legacy image files cannot cause image/thumbnail references to be cleared while linking. Unrelated Item fields and other child tables are preserved. Normal direct Item editing still follows ERPNext's normal rules.
 
 Manual product sync now records success/failure against the revision captured before publishing. Successful work does not trigger a redundant background remote check. A newer revision arriving during HTTP remains pending. Failures use the existing retry backoff. Sync results continue to live in operational state/log records, rather than saving Item on every sync.

@@ -9,6 +9,7 @@ from .stock_holds import stock_holds,stock_orders
 from .sync_state import STATE,StateStore,payload_hash
 from .sync import product_payload,sync_product
 from .environment import site_is_allowed
+from .b2b import b2b_enabled
 
 REMOTE_RECHECK_SECONDS=3600
 MAX_PRODUCTS_PER_RUN=25
@@ -73,7 +74,7 @@ def process_changes(mappings,config,client,snapshot=None,store=None,clock=None,s
         if state.get('next_retry') and get_datetime(state['next_retry'])>now:
             result['retry_deferred']+=1;continue
         held=stock_orders(mapping['item_code'],holds) if mapping.get('sync_stock') else []
-        if held and not mapping.get('sync_price'):
+        if held and not (mapping.get('sync_price') or b2b_enabled(config)):
             store.hold(name,version)
             result['products'].append(dict(item_code=mapping['item_code'],status='Stock Held',stock_blocked=len(held),stock_orders=held,payload={}))
             continue

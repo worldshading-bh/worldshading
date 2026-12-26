@@ -89,6 +89,20 @@
    "reqd": 1
   },
   {
+   "fieldname": "sync_b2b_prices",
+   "fieldtype": "Check",
+   "label": "Sync B2B Prices",
+   "default": "0",
+   "description": "Export a separate B2B price to mapped Woo products and variations."
+  },
+  {
+   "fieldname": "b2b_price_list",
+   "fieldtype": "Link",
+   "label": "B2B Price List",
+   "options": "Price List",
+   "depends_on": "sync_b2b_prices"
+  },
+  {
    "fieldname": "stock_section",
    "fieldtype": "Section Break",
    "label": "Stock"
@@ -332,6 +346,8 @@
   "currency",
   "pricing_column",
   "price_list",
+  "sync_b2b_prices",
+  "b2b_price_list",
   "stock_section",
   "warehouse",
   "stock_policy_column",
