@@ -4,7 +4,7 @@ from time import monotonic
 import frappe
 from frappe.utils import now_datetime,get_datetime
 from .common import SETTINGS,log
-from .item_links import LINK,TABLE
+from .item_links import AwaitingItemApproval,LINK,TABLE
 from .stock_holds import stock_holds,stock_orders
 from .sync_state import STATE,StateStore,payload_hash
 from .sync import product_payload,sync_product
@@ -96,8 +96,11 @@ def process_changes(mappings,config,client,snapshot=None,store=None,clock=None,s
             outcome=sync_fn(mapping,config,client,context=context)
             if outcome['status'] in ('Updated','Unchanged'):
                 store.ack(name,version,payload_hash(mapping,outcome['payload']),now)
-            elif outcome['status']=='Stock Held':store.hold(name,version)
+            elif outcome['status'] in ('Stock Held','Awaiting Item Approval'):store.hold(name,version)
             else:store.fail(name,version,outcome.get('error') or 'Product sync failed',now)
+        except AwaitingItemApproval as exc:
+            store.hold(name,version)
+            outcome=dict(item_code=mapping['item_code'],status='Awaiting Item Approval',message=str(exc),payload={})
         except Exception as exc:
             if not counted:
                 if attempted>=MAX_PRODUCTS_PER_RUN or monotonic()-started>=PRODUCT_WORK_SECONDS:

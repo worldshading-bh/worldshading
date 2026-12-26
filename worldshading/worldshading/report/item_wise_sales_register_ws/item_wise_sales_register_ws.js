@@ -4,13 +4,117 @@
 (function () {
 	"use strict";
 
+	function setup_item_upload(report) {
+		var call = frappe.call;
+		if (!call.iwsr_upload_post) {
+			frappe.call = function (options) {
+				if (options && options.type === "GET" && options.args &&
+					options.args.report_name === "Item-wise Sales Register WS" &&
+					options.args.filters && options.args.filters.uploaded_item_codes &&
+					(options.method === "frappe.desk.query_report.run" ||
+						options.method === "frappe.desk.query_report.background_enqueue_run")) {
+					options = Object.assign({}, options, {type: "POST"});
+				}
+				var args = Array.prototype.slice.call(arguments);
+				args[0] = options;
+				return call.apply(this, args);
+			};
+			frappe.call.iwsr_upload_post = true;
+		}
+		report.iwsr_upload_button = report.page.add_inner_button(__("Upload Item Codes"), function () {
+			if (get_uploaded_codes(report).length) {
+				report.set_filter_value("uploaded_item_codes", "");
+				update_filter_summary(report);
+				return;
+			}
+			frappe.confirm(
+				__("Make sure the first sheet of your Excel file has a column titled Item Code, with the header within the first 10 rows. Continue to select the file?"),
+				function () { upload_item_codes(report); }
+			);
+		});
+	}
+
+	function upload_item_codes(report) {
+		var input = document.createElement("input");
+		input.type = "file";
+		input.accept = ".xlsx";
+		input.onchange = function () {
+			var file = input.files[0];
+			if (!file) { return; }
+			if (!/\.xlsx$/i.test(file.name) || file.size > 1000000) {
+				frappe.msgprint(__("Choose an .xlsx workbook under 1 MB."));
+				return;
+			}
+			var reader = new FileReader();
+			reader.onerror = function () {
+				frappe.msgprint(__("Could not read the selected workbook."));
+			};
+			reader.onload = function () {
+				frappe.call({
+					method: "worldshading.worldshading.report.item_wise_sales_register_ws." +
+						"item_wise_sales_register_ws.read_sales_item_workbook",
+					args: {content: reader.result.split(",")[1]},
+					type: "POST",
+					freeze: true
+				}).then(function (response) {
+					var result = response.message;
+					if (!result) { return; }
+					var message = __("Matched {0} item codes.", [result.item_codes.length]);
+					if (result.skipped.length) {
+						message += "<br>" + __("Unavailable item codes") + ": " +
+							frappe.utils.escape_html(result.skipped.join(", "));
+					}
+					if (result.item_codes.length) {
+						report.set_filter_value("uploaded_item_codes", JSON.stringify(result.item_codes));
+						update_filter_summary(report);
+					} else if (get_uploaded_codes(report).length) {
+						message += "<br>" + __("The previous report selection is still active.");
+					}
+					frappe.msgprint(message);
+				});
+			};
+			reader.readAsDataURL(file);
+		};
+		input.click();
+	}
+
+	function get_uploaded_codes(report) {
+		try {
+			var codes = JSON.parse(report.get_filter_value("uploaded_item_codes") || "[]");
+			return Array.isArray(codes) ? codes : [];
+		} catch (error) {
+			return [];
+		}
+	}
+
+	function show_uploaded_codes(codes) {
+		var dialog = new frappe.ui.Dialog({
+			title: __("Uploaded Item Codes"),
+			fields: [{fieldname: "selection", fieldtype: "HTML"}]
+		});
+		var wrapper = dialog.fields_dict.selection.$wrapper;
+		var list = $("<textarea class='form-control' readonly></textarea>")
+			.css({height: "320px", maxHeight: "50vh", resize: "vertical"});
+		$("<input type='search' class='form-control' style='margin-bottom:8px'>")
+			.attr("placeholder", __("Search item codes"))
+			.attr("aria-label", __("Search item codes"))
+			.appendTo(wrapper).on("input", function () {
+				var query = this.value.toLowerCase();
+				list.val(codes.filter(function (code) {
+					return String(code).toLowerCase().indexOf(query) !== -1;
+				}).join("\n"));
+			});
+		list.attr("aria-label", __("Uploaded Item Codes")).val(codes.join("\n")).appendTo(wrapper);
+		dialog.show();
+	}
+
 	function apply_filter_labels(report) {
 		var page_form = report.page.main.find(".page-form");
 		page_form.addClass("iwsr-ws-filter-form");
 		(report.filters || []).forEach(function (filter) {
 			var field = filter.df || {};
 			var wrapper = $(filter.wrapper);
-			if (!field.fieldname || !wrapper.length) {
+			if (!field.fieldname || field.hidden || !wrapper.length) {
 				return;
 			}
 			wrapper.addClass("iwsr-ws-filter-control");
@@ -30,6 +134,10 @@
 	function update_filter_summary(report) {
 		var summary = report.page.main.find(".iwsr-ws-filter-summary");
 		var values = [];
+		var codes = get_uploaded_codes(report);
+		if (report.iwsr_upload_button) {
+			report.iwsr_upload_button.text(__(codes.length ? "Clear Uploaded Items" : "Upload Item Codes"));
+		}
 		(report.filters || []).forEach(function (filter) {
 			var field = filter.df || {};
 			var value = report.get_filter_value(field.fieldname);
@@ -38,6 +146,7 @@
 				value = __("Yes");
 			}
 			if (value === undefined || value === null || value === "") { return; }
+			if (field.fieldname === "uploaded_item_codes") { return; }
 			values.push(
 				"<span><strong>" + frappe.utils.escape_html(__(field.label || field.fieldname)) +
 				":</strong> " + frappe.utils.escape_html(String(value)) + "</span>"
@@ -48,6 +157,13 @@
 				.insertAfter(report.page.main.find(".page-form"));
 		}
 		summary.html(values.join(""));
+		if (codes.length) {
+			$("<span></span>").text(__("Excel selection: {0} item codes", [codes.length])).appendTo(summary);
+			$("<button type='button' class='btn btn-link btn-xs'></button>")
+				.text(__("View Item Codes")).appendTo(summary).on("click", function () {
+					show_uploaded_codes(codes);
+				});
+		}
 	}
 
 	function restore_prepared_filters(report) {
@@ -264,6 +380,7 @@
 			{fieldname: "from_date", label: __("From Date"), fieldtype: "Date", reqd: 1, "default": frappe.datetime.add_months(frappe.datetime.get_today(), -1)},
 			{fieldname: "to_date", label: __("To Date"), fieldtype: "Date", reqd: 1, "default": frappe.datetime.get_today()},
 			{fieldname: "item_code", label: __("Item Code"), fieldtype: "Link", options: "Item"},
+			{fieldname: "uploaded_item_codes", label: __("Uploaded Item Codes"), fieldtype: "Data", hidden: 1},
 			{fieldname: "item_name", label: __("Item Name"), fieldtype: "Data"},
 			{fieldname: "item_group", label: __("Item Group"), fieldtype: "Link", options: "Item Group"},
 			{fieldname: "brand", label: __("Brand"), fieldtype: "Link", options: "Brand"},
@@ -276,9 +393,11 @@
 		],
 		onload: function (report) {
 			install_static_style();
+			setup_item_upload(report);
 			apply_filter_labels(report);
-			update_filter_summary(report);
-			return restore_prepared_filters(report);
+			return restore_prepared_filters(report).then(function () {
+				update_filter_summary(report);
+			});
 		},
 		after_datatable_render: function (datatable) {
 			apply_datatable_style(datatable);

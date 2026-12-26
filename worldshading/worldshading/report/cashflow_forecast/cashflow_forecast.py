@@ -239,21 +239,35 @@ def get_draft_purchase(company, purchase_order):
     if len(schedule)>100:
         frappe.throw(_('Maximum 100 supplier payments.'))
     payments,moved = [],0
+    installments = []
     for row in schedule:
-        amount = money(Decimal(str(row.get('payment_amount') or 0))*rate)
+        amount = Decimal(str(row.get('payment_amount') or 0))
         if not amount:
             continue
         if amount<0 or not row.get('due_date'):
             frappe.throw(_('Complete the draft PO payment amounts and dates first.'))
-        due = as_date(row.due_date)
-        moved += int(due<start)
-        payments.append(dict(date=str(max(due,start)),amount=str(amount)))
-    if not schedule:
+        installments.append((as_date(row.due_date),amount))
+    if schedule:
+        precision = po.precision('grand_total')
+        po_total = money(po.get('rounded_total') or po.get('grand_total'),precision)
+        schedule_total = sum((amount for _,amount in installments),Decimal(0))
+        if not installments or money(schedule_total,precision)!=po_total:
+            frappe.throw(_('The draft PO payment schedule must cover its full supplier total. Complete it on the PO first.'))
+        # ERPNext can round base currency per item. Allocate its saved base total
+        # by the original payment shares and round cumulative amounts to balance exactly.
+        cumulative, allocated = Decimal(0), money(0)
+        for due, amount in installments:
+            cumulative += amount
+            base_cumulative = money(total*cumulative/schedule_total)
+            payment = base_cumulative-allocated
+            allocated = base_cumulative
+            if payment:
+                moved += int(due<start)
+                payments.append(dict(date=str(max(due,start)),amount=str(payment)))
+    else:
         due = as_date(po.get('transaction_date') or start)
         moved += int(due<start)
         payments = [dict(date=str(max(due,start)),amount=str(total))]
-    if not payments or abs(sum((money(row['amount']) for row in payments),money(0))-total)>money('.001')*len(payments):
-        frappe.throw(_('The draft PO payment schedule must cover its full supplier total. Complete it on the PO first.'))
     company_country = (frappe.db.get_value('Company',company,'country') or '').strip().lower()
     supplier_country = (po.get('supplier_country') or '').strip().lower()
     international = bool(company_country and supplier_country and company_country!=supplier_country)

@@ -3,6 +3,11 @@ frappe.ui.form.on("Sales Invoice", {
 
     before_workflow_action(frm) {
 
+        // Verify WhatsApp only before the invoice is first submitted.
+        if (frm.doc.docstatus !== 0) {
+            return Promise.resolve();
+        }
+
         // ==================================================
         // Only specific actions
         // ==================================================

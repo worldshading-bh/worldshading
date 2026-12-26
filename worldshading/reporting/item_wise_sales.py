@@ -350,10 +350,15 @@ def _invoice_conditions(filters):
 	return conditions
 
 
-def _item_conditions(filters, row_alias, item_alias):
+def _item_conditions(filters, row_alias, item_alias, include_bundle_parent=False):
 	conditions = []
 	if filters.get("_item_codes"):
-		conditions.append("{0}.item_code in %(_item_codes)s".format(row_alias))
+		item_condition = "{0}.item_code in %(_item_codes)s".format(row_alias)
+		if include_bundle_parent:
+			item_condition = "({0} or {1}.parent_item in %(_item_codes)s)".format(
+				item_condition, row_alias
+			)
+		conditions.append(item_condition)
 	if filters.get("item_code"):
 		conditions.append("{0}.item_code = %(item_code)s".format(row_alias))
 	if filters.get("item_name"):
@@ -398,7 +403,9 @@ def _get_direct_rows(filters):
 
 def _get_packed_rows(filters):
 	selection_conditions = _invoice_conditions(filters)
-	selection_conditions.extend(_item_conditions(filters, "pi", "item"))
+	selection_conditions.extend(_item_conditions(
+		filters, "pi", "item", include_bundle_parent=bool(filters.get("uploaded_item_codes"))
+	))
 	return frappe.db.sql("""
 		select
 			si.name as invoice, si.posting_date, si.posting_time,

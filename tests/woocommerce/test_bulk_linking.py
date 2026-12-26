@@ -112,12 +112,28 @@ class BulkLinkTests(unittest.TestCase):
         self.assertEqual(self.m.apply([row])['rows'][0]['status'],'Failed')
         self.item.save.assert_not_called()
 
-    def test_recovery_failure_keeps_cursor_and_successes_are_idempotent(self):
+    def test_recovery_continues_to_next_product_after_failed_mapping(self):
         self.config.update(automatic_sync=1,auto_link_skus=1)
         self.f.db.get_single_value.return_value=None
+        self.m.catalog_chunk=Mock(side_effect=[
+            dict(rows=[dict(status='Ready', variation_id=0)], page=2, variation_page=1, done=False),
+            dict(rows=[dict(status='Ready', variation_id=0)], page=3, variation_page=1, done=True)])
+        self.m.apply_rows=Mock(side_effect=[dict(rows=[dict(status='Failed')]),dict(rows=[dict(status='Linked')])])
+        self.assertEqual([row['status'] for row in self.m.recover(self.config)['rows']], ['Failed','Linked'])
+
+    def test_recovery_resumes_later_variation_after_budget_expires(self):
+        self.config.update(automatic_sync=1,auto_link_skus=1)
+        self.f.db.get_single_value.return_value=None
+        self.m.catalog_chunk=Mock(return_value=dict(rows=[dict(status='Ready',variation_id=11),dict(status='Ready',variation_id=12)],
+            page=2,variation_page=1,done=False))
         self.m.apply_rows=Mock(return_value=dict(rows=[dict(status='Failed')]))
+        self.m.monotonic=Mock(side_effect=[0,65])
         self.m.recover(self.config)
-        self.f.db.set_value.assert_not_called()
+        cursor=self.f.db.set_value.call_args[0][3]
+        self.f.db.get_single_value.return_value=cursor
+        self.m.monotonic=Mock(side_effect=[0,65])
+        self.m.recover(self.config)
+        self.assertEqual(self.m.apply_rows.call_args[0][2], [dict(status='Ready',variation_id=12)])
 
     def test_completed_scan_restarts_after_hour_and_not_every_stock_event(self):
         self.config.update(automatic_sync=1,auto_link_skus=1)
@@ -144,6 +160,34 @@ class BulkLinkTests(unittest.TestCase):
         self.assertEqual((data['page'],data['variation_page']),(3,3))
         self.assertEqual(len(data['rows']),25)
 
+    def test_recovery_reports_bad_variation_and_still_links_valid_sibling(self):
+        self.config.update(automatic_sync=1,auto_link_skus=1)
+        self.f.db.get_single_value.return_value=None
+        self.m.apply_rows=Mock(return_value=dict(rows=[dict(status='Linked')]))
+        def get(path, params):
+            if path=='products':
+                return [dict(id=10,type='variable',sku='PARENT')] if params['page']==1 else []
+            return [dict(id=11,sku='CODE',parent_id=999),dict(id=12,sku='CODE',parent_id=10)]
+        self.client.get.side_effect=get
+        self.assertEqual([row['status'] for row in self.m.recover(self.config)['rows']], ['Failed','Linked'])
+
+    def test_bad_parent_does_not_block_the_next_product(self):
+        self.config.update(automatic_sync=1,auto_link_skus=1)
+        self.f.db.get_single_value.return_value=None
+        self.m.apply_rows=Mock(return_value=dict(rows=[dict(status='Linked')]))
+        def get(path, params):
+            return [dict(id=0),dict(id=10,type='simple',sku='CODE')] if params['page']==1 else []
+        self.client.get.side_effect=get
+        self.assertEqual([row['status'] for row in self.m.recover(self.config)['rows']], ['Failed','Linked'])
+
+    def test_automatic_catalog_reuses_one_parent_page_across_multiple_chunks(self):
+        parents = {}
+        self.client.get.side_effect = None
+        self.client.get.return_value = [dict(id=10,type='simple',sku='CODE'),dict(id=20,type='simple',sku='')]
+        for page in (1,2,3):
+            self.m.catalog_chunk(self.config,self.client,page,continue_on_error=True,parent_pages=parents)
+        self.client.get.assert_called_once()
+
     def test_apply_is_post_gated_and_bounded(self):
         for rows in [[],[{}]*26,{},[None]]:
             with self.assertRaises(ValueError):self.m.apply(rows)
@@ -153,7 +197,7 @@ class BulkLinkTests(unittest.TestCase):
     def test_slow_discovery_still_applies_one_candidate_instead_of_starving(self):
         self.config.update(automatic_sync=1,auto_link_skus=1)
         self.f.db.get_single_value.return_value=None
-        self.m.catalog_chunk=Mock(return_value=dict(rows=[dict(status='Ready')],page=2,variation_page=1,done=False))
+        self.m.catalog_chunk=Mock(return_value=dict(rows=[dict(status='Ready',variation_id=0)],page=2,variation_page=1,done=False))
         self.m.apply_rows=Mock(return_value=dict(rows=[dict(status='Linked')]))
         self.m.monotonic=Mock(side_effect=[0,65,66])
         result=self.m.recover(self.config)

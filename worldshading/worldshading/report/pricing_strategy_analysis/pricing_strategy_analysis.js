@@ -128,6 +128,7 @@ function restore_prepared_pricing_strategy_filters(report) {
 		args: {prepared_report_name: prepared_report_name}
 	}).then(function (response) {
 		apply_prepared_pricing_strategy_filters(report, response.message || {});
+		render_uploaded_item_selection(report);
 	});
 }
 
@@ -1009,6 +1010,10 @@ function show_item_price_update_dialog(report) {
 								callback: function (update_response) {
 									var result = update_response.message || {};
 									dialog.hide();
+									if (result.queued) {
+										watch_uploaded_price_update(preview.token);
+										return;
+									}
 									frappe.msgprint(__(
 										"Item Price update completed. Created: {0}, Updated: {1}, Unchanged: {2}.",
 										[result.created || 0, result.updated || 0, result.unchanged || 0]
@@ -1055,6 +1060,36 @@ function get_item_price_limit_notice(selection, preview) {
 		) + '</strong></p>';
 	}
 	return "";
+}
+
+function watch_uploaded_price_update(token, campaign) {
+	frappe.show_alert(__(campaign ? "Fixed-rate campaign queued." : "Excel Item Price update queued."));
+	var checks = 0;
+	function poll() {
+		frappe.call({
+			method: "worldshading.worldshading.report.pricing_strategy_analysis." +
+				"pricing_strategy_analysis.get_uploaded_price_update_status",
+			args: {preview_token: token}
+		}).then(function (response) {
+			var result = response.message || {};
+			if ((result.state === "Queued" || result.state === "Running") && ++checks < 360) {
+				setTimeout(poll, 5000);
+				return;
+			}
+			var message = __("Item Price job: {0}. Created: {1}, Updated: {2}, Unchanged: {3}.",
+				[result.state, result.created || 0, result.updated || 0, result.unchanged || 0]);
+			if (campaign) {
+				message = __("Campaign job: {0}. Pricing Rules created: {1}.", [result.state, result.created || 0]);
+			}
+			if (result.failed && result.failed.length) {
+				message += "<br>" + __("Failed rows") + ": " + frappe.utils.escape_html(
+					result.failed.map(function (row) { return row.item_code + " (" + row.price_list + ")"; }).join(", ")
+				);
+			}
+			frappe.msgprint(message);
+		});
+	}
+	setTimeout(poll, 5000);
 }
 
 function refresh_item_price_scope_preview(dialog, preview, prepared_report_name, limit_notice) {
@@ -1165,7 +1200,7 @@ function make_mutable_preview_rows(rows, prefix) {
 	});
 }
 
-function get_pricing_rule_item_preview_fields(tier_count) {
+function get_pricing_rule_item_preview_fields(tier_count, fixed_rate) {
 	var fields = [
 		{fieldname: "item_code", fieldtype: "Data", label: __("Item Code"),
 			in_list_view: 1, read_only: 1, columns: 2},
@@ -1174,10 +1209,12 @@ function get_pricing_rule_item_preview_fields(tier_count) {
 		{fieldname: "pricing_group", fieldtype: "Data", label: __("Pricing Group"),
 			in_list_view: 1, read_only: 1, columns: 2}
 	];
+	if (fixed_rate) fields.pop();
 	for (var index = 1; index <= tier_count; index++) {
 		fields.push({
-			fieldname: "tier_" + index + "_discount_percent", fieldtype: "Percent",
-			label: __("Tier {0} %", [index]), in_list_view: 1,
+			fieldname: "tier_" + index + (fixed_rate ? "_net" : "_discount_percent"),
+			fieldtype: fixed_rate ? "Currency" : "Percent",
+			label: __(fixed_rate ? "Tier {0} Rate" : "Tier {0} %", [index]), in_list_view: 1,
 			read_only: 1, columns: 1
 		});
 	}
@@ -1244,7 +1281,62 @@ function get_effective_mixed_conditions(rule_mode, value) {
 	return rule_mode === "separate" ? 0 : (Number(value) === 1 ? 1 : 0);
 }
 
-function show_bulk_pricing_rule_update_dialog(report) {
+function show_fixed_rate_rule_summary(plan, item_dialog) {
+	var method = "worldshading.worldshading.report.pricing_strategy_analysis.pricing_strategy_analysis.";
+	var content = $("<div></div>");
+	$("<p></p>").text(__("{0} tier rules · All selling price lists · {1} to {2} · Priority {3}",
+		[plan.entries.length, plan.start, plan.end, plan.priority])).appendTo(content);
+	if (plan.skipped.length) {
+		$("<p class='text-warning'></p>").text(__("Missing positive tier rates: {0}", [plan.skipped.join(", ")])).appendTo(content);
+	}
+	if (plan.conflicts.length) {
+		$("<p class='text-warning'></p>").text(__("Overlapping item rules: {0}", [
+			plan.conflicts.map(function (row) { return row.rule + " (" + row.priority + ")"; }).join(", ")
+		])).appendTo(content);
+	}
+	var blocked = plan.conflicts.some(function (row) { return row.blocking; });
+	if (blocked) {
+		$("<p class='text-warning'></p>").text(__("Resolve equal or higher priorities and stacking before creating these rules.")).appendTo(content);
+	}
+	var table = $("<table class='table table-bordered table-condensed'></table>")
+		.appendTo($("<div style='max-height:45vh;overflow:auto'></div>").appendTo(content));
+	var header = $("<tr></tr>").appendTo($("<thead></thead>").appendTo(table));
+	["Tier", "Quantity", "Item Codes", "UOM", "Rate"].forEach(function (label) {
+		$("<th></th>").text(__(label)).appendTo(header);
+	});
+	var body = $("<tbody></tbody>").appendTo(table);
+	plan.entries.forEach(function (row) {
+		var cells = $("<tr></tr>").appendTo(body);
+		[row.tier, row.maximum ? row.minimum + "–" + row.maximum : row.minimum + "+",
+			row.items.map(function (item) { return item.item_code; }).join(", "),
+			row.uom, plan.currency + " " + row.rate].forEach(function (value) {
+			$("<td></td>").text(value).appendTo(cells);
+		});
+	});
+	var preview = new frappe.ui.Dialog({
+		title: __("Review Fixed-Rate Rules"),
+		fields: [{fieldtype: "HTML", options: content.html()}],
+		primary_action_label: __("Create Campaign Rules"),
+		primary_action: function () {
+			if (blocked || !plan.entries.length) return;
+			preview.get_primary_btn().prop("disabled", true);
+			frappe.call({
+				method: method + "enqueue_fixed_rate_campaign",
+				args: {token: plan.token},
+				callback: function () {
+					preview.hide();
+					item_dialog.hide();
+					watch_uploaded_price_update(plan.token, true);
+				},
+				error: function () { preview.get_primary_btn().prop("disabled", false); }
+			});
+		}
+	});
+	preview.show();
+	preview.get_primary_btn().prop("disabled", blocked || !plan.entries.length);
+}
+
+function show_bulk_pricing_rule_update_dialog(report, fixed_rate) {
 	var prepared_report_name = report.raw_data && report.raw_data.doc && report.raw_data.doc.name;
 	if (!prepared_report_name) {
 		frappe.msgprint(__("Open a completed Pricing Strategy Analysis Prepared Report before updating Pricing Rules."));
@@ -1259,16 +1351,17 @@ function show_bulk_pricing_rule_update_dialog(report) {
 		method: "worldshading.worldshading.report.pricing_strategy_analysis." +
 			"pricing_strategy_analysis.preview_bulk_pricing_rule_update",
 		freeze: true,
-		freeze_message: __("Preparing item discount preview..."),
+		freeze_message: __("Preparing item preview..."),
 		args: {prepared_report_name: prepared_report_name,
-			item_codes: JSON.stringify(selection.item_codes)},
+			item_codes: JSON.stringify(fixed_rate || report.get_filter_value("uploaded_item_codes")
+				? selection.all_item_codes : selection.item_codes), fixed_rate: fixed_rate ? 1 : 0},
 		callback: function (response) {
 			var preview = response.message || {};
-			var item_fields = get_pricing_rule_item_preview_fields(preview.tiers);
+			var item_fields = get_pricing_rule_item_preview_fields(preview.tiers, fixed_rate);
 			var pricing_rule_item_rows = make_mutable_preview_rows(
 				preview.items || [], "pricing-rule-item"
 			);
-			var notice = selection.total_count > 50
+			var notice = preview.limited_to_first_50
 				? '<p class="text-warning"><strong>' +
 					__("Only the first 50 Items are included from {0} displayed Items.", [selection.total_count]) +
 					'</strong></p>' : "";
@@ -1279,9 +1372,14 @@ function show_bulk_pricing_rule_update_dialog(report) {
 					{fieldtype: "HTML", options: notice +
 						'<p>' + __("To remove Items, tick their left-side row boxes and click Delete. Every Item remaining in the table will be included.") + '</p>'},
 					{fieldname: "rule_mode", fieldtype: "Select", label: __("Rule Creation Mode"),
-						options: "Combined\nSeparate by Item\nGroup by Same Discount",
-						default: "Combined", reqd: 1,
-						description: __("Combined uses one editable average per tier. Separate keeps each Item's exact discount. Group by Same Discount combines only Items with equal discounts.")},
+						options: fixed_rate ? "Separate by Item\nGroup by Same Rate" : "Combined\nSeparate by Item\nGroup by Same Discount",
+						default: fixed_rate ? "Separate by Item" : "Combined", reqd: 1,
+						description: fixed_rate ? __("Group by Same Rate shares a rule only when the tier rate and UOM match.") : __("Combined uses one editable average per tier. Separate keeps each Item's exact discount. Group by Same Discount combines only Items with equal discounts.")},
+					].concat(fixed_rate ? [
+					{fieldname: "start", label: __("Valid From"), fieldtype: "Date", reqd: 1},
+					{fieldname: "end", label: __("Valid Upto"), fieldtype: "Date", reqd: 1},
+					{fieldname: "priority", label: __("Priority"), fieldtype: "Int", reqd: 1}
+					] : [
 					{fieldname: "rule_set_name", fieldtype: "Data", label: __("Rule Set Name"),
 						default: preview.default_rule_set_name || "Selected Items", reqd: 1,
 						description: __("Naming format: PSA - {Rule Set Name} - Tier 1. Change only this Rule Set Name; PSA and the tier are added automatically. Using the same name and mode updates matching rules.")},
@@ -1289,11 +1387,12 @@ function show_bulk_pricing_rule_update_dialog(report) {
 						label: __("Mixed Conditions"), default: 0,
 						depends_on: "eval:doc.rule_mode!='Separate by Item'",
 						description: __("Quantities from different selected Items are combined to reach the tier quantity. Example: 3 + 2 qualifies for a minimum quantity of 5.")},
-					{fieldname: "pricing_rule_items", fieldtype: "Table", label: __("Items and Suggested Discounts"),
+					], [
+					{fieldname: "pricing_rule_items", fieldtype: "Table", label: __(fixed_rate ? "Items and Tier Rates" : "Items and Suggested Discounts"),
 						cannot_add_rows: true, cannot_delete_rows: false, in_place_edit: true,
 						data: pricing_rule_item_rows,
 						fields: item_fields}
-				],
+				]),
 				primary_action_label: __("Review Tier Rules"),
 				primary_action: function () {
 					var values = item_dialog.get_values();
@@ -1314,6 +1413,20 @@ function show_bulk_pricing_rule_update_dialog(report) {
 					var selected_codes = get_remaining_pricing_rule_item_codes(rows);
 					if (!selected_codes.length) {
 						frappe.msgprint(__("Select at least one Item."));
+						return;
+					}
+					if (fixed_rate) {
+						frappe.call({
+							method: "worldshading.worldshading.report.pricing_strategy_analysis." +
+								"pricing_strategy_analysis.preview_fixed_rate_campaign",
+							freeze: true,
+							args: {prepared_report_name: prepared_report_name, item_codes: JSON.stringify(selected_codes),
+								start: values.start, end: values.end, priority: values.priority,
+								mode: values.rule_mode === "Group by Same Rate" ? "same_rate" : "separate"},
+							callback: function (response) {
+								if (response.message) show_fixed_rate_rule_summary(response.message, item_dialog);
+							}
+						});
 						return;
 					}
 					var rule_mode = get_pricing_rule_mode(values.rule_mode);
@@ -1348,6 +1461,14 @@ function show_bulk_pricing_rule_update_dialog(report) {
 	});
 }
 
+function pricing_rule_overlap_warning(conflicts) {
+	if (!conflicts || !conflicts.length) return "";
+	return '<p class="text-warning"><strong>' +
+		__("Overlapping active Pricing Rules") + '</strong><br>' +
+		frappe.utils.escape_html(conflicts.join("; ")) + '<br>' +
+		__("Review Priority on the overlapping rules. Use a higher priority for the intended rule, check Apply Multiple Pricing Rules, and verify the selling price.") + '</p>';
+}
+
 function show_bulk_pricing_rule_summary_dialog(summary) {
 	var mode_message = summary.rule_mode === "separate"
 		? __("A separate Pricing Rule will be saved for every selected Item and tier.")
@@ -1361,7 +1482,8 @@ function show_bulk_pricing_rule_summary_dialog(summary) {
 				frappe.utils.escape_html(summary.rule_set_name || "") + '</p><p>' +
 				__("Selected Items: {0}.", [summary.selected_item_count || 0]) + " " +
 				mode_message + '</p><p>' +
-				__("You may edit the Final Discount % before continuing.") + '</p>'},
+				__("You may edit the Final Discount % before continuing.") + '</p>' +
+				pricing_rule_overlap_warning(summary.conflicts)},
 			{fieldname: "tier_rules", fieldtype: "Table", label: __("Tier Rules"),
 				cannot_add_rows: true, cannot_delete_rows: true, in_place_edit: true,
 				data: summary.entries || [], get_data: function () { return summary.entries || []; },
@@ -1376,7 +1498,8 @@ function show_bulk_pricing_rule_summary_dialog(summary) {
 				frappe.msgprint(__("Include at least one quantity tier."));
 				return;
 			}
-			frappe.confirm(__("Create or update these quantity Pricing Rules?"), function () {
+			frappe.confirm(__("Create or update these quantity Pricing Rules?") +
+				pricing_rule_overlap_warning(summary.conflicts), function () {
 				summary_dialog.get_primary_btn().prop("disabled", true);
 				frappe.call({
 					method: "worldshading.worldshading.report.pricing_strategy_analysis." +
@@ -1389,7 +1512,7 @@ function show_bulk_pricing_rule_summary_dialog(summary) {
 						frappe.msgprint(__(
 							"Pricing Rule update completed. Created: {0}, Updated: {1}, Unchanged: {2}.",
 							[result.created || 0, result.updated || 0, result.unchanged || 0]
-						));
+						) + pricing_rule_overlap_warning(result.conflicts));
 					},
 					error: function () { summary_dialog.get_primary_btn().prop("disabled", false); }
 				});
@@ -1426,10 +1549,136 @@ function get_pricing_rule_tier_summary_fields() {
 	];
 }
 
+function render_uploaded_item_selection(report, selection) {
+	if (selection === undefined) selection = report.get_filter_value("uploaded_item_codes");
+	var codes;
+	try {
+		codes = JSON.parse(selection || "[]");
+	} catch (error) {
+		codes = [];
+	}
+	var form = report.page.main.find(".page-form");
+	form.children(".pricing-upload-selection").remove();
+	var has_selection = Array.isArray(codes) && codes.length > 0;
+	if (report.pricing_upload_button) {
+		report.pricing_upload_button.text(__(has_selection ? "Clear Uploaded Items" : "Upload Item Codes"));
+	}
+	if (!has_selection) return;
+	var line = $("<div class='pricing-upload-selection' style='display:inline-flex;align-items:center;min-height:50px;padding:13px 8px 0'></div>");
+	var sales_filter = report.get_filter("exclude_items_without_sales");
+	if (sales_filter && sales_filter.wrapper) {
+		line.insertAfter(sales_filter.wrapper);
+	} else {
+		line.appendTo(form);
+	}
+
+	$("<strong style='margin-left:8px'></strong>")
+		.text(__("Excel selection: {0} item codes", [codes.length])).appendTo(line);
+	$("<button type='button' class='btn btn-link btn-xs'></button>")
+		.text(__("View Item Codes")).appendTo(line).on("click", function () {
+			var dialog = new frappe.ui.Dialog({
+				title: __("Uploaded Item Codes"),
+				fields: [{fieldname: "selection", fieldtype: "HTML"}]
+			});
+			var wrapper = dialog.fields_dict.selection.$wrapper;
+			var list = $("<textarea class='form-control' readonly></textarea>")
+				.css({height: "320px", maxHeight: "50vh", resize: "vertical"});
+			$("<input type='search' class='form-control' style='margin-bottom:8px'>")
+				.attr("placeholder", __("Search item codes"))
+				.attr("aria-label", __("Search item codes"))
+				.appendTo(wrapper).on("input", function () {
+					var query = this.value.toLowerCase();
+					list.val(codes.filter(function (code) {
+						return String(code).toLowerCase().indexOf(query) !== -1;
+					}).join("\n"));
+				});
+			list.attr("aria-label", __("Uploaded Item Codes")).val(codes.join("\n")).appendTo(wrapper);
+			dialog.show();
+		});
+}
+
+function enable_pricing_upload_post_requests() {
+	var call = frappe.call;
+	if (call.pricing_upload_post_requests) return;
+	// Frappe v12 sends prepared report filters in GET URLs by default.
+	frappe.call = function (options) {
+		if (options && options.type === "GET" && options.args &&
+			options.args.report_name === "Pricing Strategy Analysis" &&
+			options.args.filters && options.args.filters.uploaded_item_codes &&
+			(options.method === "frappe.desk.query_report.run" ||
+				options.method === "frappe.desk.query_report.background_enqueue_run")) {
+			options = Object.assign({}, options, {type: "POST"});
+		}
+		var args = Array.prototype.slice.call(arguments);
+		args[0] = options;
+		return call.apply(this, args);
+	};
+	frappe.call.pricing_upload_post_requests = true;
+}
+
+function upload_pricing_item_codes(report) {
+	var input = document.createElement("input");
+	input.type = "file";
+	input.accept = ".xlsx";
+	input.onchange = function () {
+		var file = input.files[0];
+		if (!file) return;
+		if (!/\.xlsx$/i.test(file.name) || file.size > 1000000) {
+			frappe.msgprint(__("Choose an .xlsx workbook under 1 MB."));
+			return;
+		}
+		var reader = new FileReader();
+		reader.onerror = function () {
+			frappe.msgprint(__("Could not read the selected workbook."));
+		};
+		reader.onload = function () {
+			frappe.call({
+				method: "worldshading.worldshading.report.pricing_strategy_analysis." +
+					"pricing_strategy_analysis.read_pricing_item_workbook",
+				args: {content: reader.result.split(",")[1]},
+				freeze: true
+			}).then(function (response) {
+				var result = response.message;
+				if (!result) return;
+				var message = __("Matched {0} item codes.", [result.item_codes.length]);
+				if (result.skipped.length) {
+					message += "<br>" + __("Unavailable item codes") + ": " +
+						frappe.utils.escape_html(result.skipped.join(", "));
+				}
+				if (result.item_codes.length) {
+					var codes = JSON.stringify(result.item_codes);
+					report.set_filter_value("uploaded_item_codes", codes);
+					render_uploaded_item_selection(report, codes);
+				} else {
+					message += "<br>" + __("The previous report selection is still active.");
+				}
+				frappe.msgprint(message);
+			});
+		};
+		reader.readAsDataURL(file);
+	};
+	input.click();
+}
+
 frappe.query_reports["Pricing Strategy Analysis"] = {
 		"onload": function (report) {
+		enable_pricing_upload_post_requests();
 		apply_pricing_strategy_filter_labels(report);
 		report.pricing_strategy_simple_view = false;
+		report.pricing_upload_button = report.page.add_inner_button(__("Upload Item Codes"), function () {
+			if (report.get_filter_value("uploaded_item_codes")) {
+				report.set_filter_value("uploaded_item_codes", "");
+				render_uploaded_item_selection(report, "");
+			} else {
+				frappe.confirm(
+					__("Make sure the first sheet of your Excel file has a column titled Item Code, with the header within the first 10 rows. Continue to select the file?"),
+					function () {
+						upload_pricing_item_codes(report);
+					}
+				);
+			}
+		});
+		report.pricing_upload_button.prependTo(report.pricing_upload_button.parent());
 		var view_button = report.page.add_inner_button(__("Simple Price View"), function () {
 			report.pricing_strategy_simple_view = !report.pricing_strategy_simple_view;
 			apply_pricing_strategy_simple_view(
@@ -1443,8 +1692,19 @@ frappe.query_reports["Pricing Strategy Analysis"] = {
 		report.page.add_inner_button(__("Update Item Price"), function () {
 			show_item_price_update_dialog(report);
 		});
+		render_uploaded_item_selection(report);
 		report.page.add_inner_button(__("Update Pricing Rule"), function () {
-			show_bulk_pricing_rule_update_dialog(report);
+			var choice = new frappe.ui.Dialog({
+				title: __("Update Pricing Rule"),
+				fields: [{fieldname: "rule_type", label: __("Rule Type"), fieldtype: "Select",
+					options: "Discount Percentage\nFixed Rate", default: "Discount Percentage", reqd: 1}],
+				primary_action_label: __("Continue"),
+				primary_action: function (values) {
+					choice.hide();
+					show_bulk_pricing_rule_update_dialog(report, values.rule_type === "Fixed Rate");
+				}
+			});
+			choice.show();
 		});
 		return restore_prepared_pricing_strategy_filters(report);
 	},
@@ -1603,6 +1863,7 @@ frappe.query_reports["Pricing Strategy Analysis"] = {
 			"fieldtype": "Check", "default": 0, "read_only": 1, "hidden": 1
 		},
 		{"fieldname": "pricing_tiers_json", "label": __("Pricing Tiers"), "fieldtype": "Data", "hidden": 1},
+		{"fieldname": "uploaded_item_codes", "label": __("Uploaded Item Codes"), "fieldtype": "Data", "hidden": 1},
 		{
 			"fieldname": "exclude_items_without_sales", "label": __("Exclude Items Without Sales"),
 			"fieldtype": "Check", "default": 0

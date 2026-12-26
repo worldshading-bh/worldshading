@@ -109,6 +109,23 @@ class ExcludedAccounts(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 prepared_access.guard_request('Cashflow Forecast',dict(company='Example',excluded_accounts=['Foreign Bank']))
 
+    def test_prepared_lookup_finds_same_exclusions_in_selection_order(self):
+        import json
+        from frappe.desk import query_report
+        from worldshading.worldshading.report.cashflow_forecast import prepared_access
+        saved = dict(company='Example',excluded_accounts=['Bank','Deposit'],end_date='2027-01-01')
+        selected = dict(saved,excluded_accounts=['Deposit','Bank'])
+
+        def find_report(report_name, filters, *args):
+            values = json.loads(filters) if isinstance(filters,str) else filters
+            match = json.dumps(values)==json.dumps(saved)
+            return dict(result=[{'date':'2026-12-15'}] if match else [])
+
+        with patch.object(prepared_access,'guard_request',return_value=True), \
+             patch.object(prepared_access,'check_payroll_access'),patch.object(query_report,'run',side_effect=find_report):
+            result = prepared_access.run('Cashflow Forecast',json.dumps(selected))
+        self.assertEqual(result['result'],[{'date':'2026-12-15'}])
+
     def test_changed_exclusions_require_rebuild_before_purchase_replay(self):
         from worldshading.worldshading.report.cashflow_forecast import prepared_access
         base=dict(company='Example',end_date='2027-01-01')

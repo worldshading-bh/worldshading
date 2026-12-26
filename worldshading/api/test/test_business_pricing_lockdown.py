@@ -105,10 +105,107 @@ class TestQuotationPricingTotals(unittest.TestCase):
 		doc = frappe._dict({
 			"doctype": "Quotation",
 			"selling_price_list": price_list,
+			"transaction_date": "2026-12-12",
 			"items": items
 		})
 		doc.precision = lambda fieldname: 3
 		return doc
+
+	def test_campaign_comparison_preserves_other_item_price_lists(self):
+		item = frappe._dict({
+			"item_code": "CAMPAIGN", "qty": 2, "pricing_rules": '["PR-CAMPAIGN"]',
+			"price_list_rate": 8, "rate": 7, "discount_amount": 1,
+			"pb_price_list": "Other Offer"
+		})
+		other = frappe._dict({
+			"item_code": "OTHER", "qty": 1, "price_list_rate": 11,
+			"rate": 9, "discount_amount": 2, "pb_price_list": "Other Offer"
+		})
+		doc = self._quotation("Standard Selling", [item, other])
+		doc.currency = "BHD"
+		doc.calculate_taxes_and_totals = MagicMock()
+		for row in (item, other):
+			row.precision = lambda fieldname: 3
+
+		with patch.object(business_pricing, "_is_protected_price_list", return_value=False), \
+				patch.object(business_pricing, "get_company_currency", return_value="BHD"), \
+				patch.object(business_pricing.frappe, "db") as database, \
+				patch.object(business_pricing.frappe, "get_all", side_effect=self._campaign_query), \
+				patch.object(business_pricing, "_get_applicable_item_price", return_value=(10, "Nos")) as lookup:
+			database.get_single_value.return_value = "Standard Selling"
+			database.get_value.return_value = frappe._dict({
+				"currency": "BHD", "enabled": 1, "selling": 1
+			})
+			business_pricing.set_regular_price_list_rates(doc)
+
+		self.assertEqual(item.rate, 8)
+		self.assertEqual(item.discount_amount, 0)
+		self.assertEqual(item.total_discount_percentage, 20)
+		self.assertEqual(other.rate, 9)
+		self.assertEqual(other.pb_price_list, "Other Offer")
+		self.assertEqual(doc.regular_price_list_subtotal, 31)
+		self.assertEqual(doc.total_item_discount, 6)
+		self.assertEqual(lookup.call_count, 1)
+
+	def test_campaign_rate_survives_missing_protected_price(self):
+		item = frappe._dict({
+			"item_code": "CAMPAIGN", "qty": 2, "pricing_rules": '["PR-CAMPAIGN"]',
+			"price_list_rate": 8, "rate": 8
+		})
+		item.precision = lambda fieldname: 3
+		doc = self._quotation("B2B Price", [item])
+		doc.currency = "BHD"
+		doc.calculate_taxes_and_totals = MagicMock()
+		with patch.object(business_pricing, "_is_protected_price_list", side_effect=lambda name: name == "B2B Price"), \
+				patch.object(business_pricing, "get_company_currency", return_value="BHD"), \
+				patch.object(business_pricing.frappe, "db") as database, \
+				patch.object(business_pricing.frappe, "get_all", side_effect=self._campaign_query), \
+				patch.object(business_pricing, "_get_applicable_item_price",
+					side_effect=lambda price_list, *args: (10 if price_list == "Standard Selling" else None, "Nos")) as lookup:
+			database.get_single_value.return_value = "Standard Selling"
+			database.get_value.return_value = frappe._dict({
+				"currency": "BHD", "enabled": 1, "selling": 1
+			})
+			business_pricing.set_regular_price_list_rates(doc)
+
+		self.assertEqual(item.rate, 8)
+		self.assertEqual(item.total_discount_percentage, 20)
+		self.assertEqual(doc.regular_price_list_subtotal, 20)
+		self.assertEqual(doc.total_item_discount, 4)
+		self.assertEqual(lookup.call_count, 1)
+		doc.calculate_taxes_and_totals.assert_not_called()
+
+	def _campaign_query(self, doctype, **kwargs):
+		if doctype == "Pricing Rule":
+			return [frappe._dict({
+				"name": "PR-CAMPAIGN", "title": "PSA Rate - CAMPAIGN",
+				"rate_or_discount": "Rate", "price_or_product_discount": "Price",
+				"rate": 8, "currency": "BHD"
+			})]
+		return []
+
+	def test_mapped_campaign_items_keep_the_quoted_comparison(self):
+		for doctype, link_field in (("Sales Order", "prevdoc_docname"), ("Sales Invoice", "so_detail")):
+			with self.subTest(doctype=doctype):
+				item = frappe._dict({
+					"item_code": "CAMPAIGN", "qty": 2, "pricing_rules": '["PR-CAMPAIGN"]',
+					"price_list_rate": 8, "rate": 8, "regular_price_list_rate": 10,
+					"total_discount_percentage": 20, "total_discount_amount": 4,
+					link_field: "SOURCE"
+				})
+				item.precision = lambda fieldname: 3
+				doc = self._quotation("Standard Selling", [item])
+				doc.update({"doctype": doctype, "currency": "BHD", "ignore_pricing_rule": 1})
+				with patch.object(business_pricing, "_is_protected_price_list", return_value=False), \
+						patch.object(business_pricing.frappe, "get_all", side_effect=self._campaign_query), \
+						patch.object(business_pricing, "_get_applicable_item_price") as lookup:
+					business_pricing.set_regular_price_list_rates(doc)
+				self.assertEqual(item.regular_price_list_rate, 10)
+				self.assertEqual(item.total_discount_percentage, 20)
+				self.assertEqual(item.total_discount_amount, 4)
+				lookup.assert_not_called()
+				if doctype == "Sales Order":
+					self.assertEqual(doc.regular_price_list_subtotal, 20)
 
 	def test_regular_price_list_totals_include_item_discount(self):
 		doc = self._quotation("Standard Selling", [
@@ -338,7 +435,10 @@ class TestQuotationPricingTotals(unittest.TestCase):
 		item.precision = lambda fieldname: 3
 		doc = self._quotation("Standard Selling", [item])
 
-		with patch.object(business_pricing.frappe, "db") as database:
+		with patch.object(business_pricing.frappe, "db") as database, \
+				patch.object(business_pricing.frappe, "get_all", return_value=[
+					frappe._dict({"new_item_code": "SERVICE-ITEM"})
+				]):
 			database.get_value.return_value = 0
 			business_pricing.set_regular_price_list_rates(doc)
 

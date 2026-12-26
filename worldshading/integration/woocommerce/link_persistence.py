@@ -2,31 +2,52 @@
 import json
 import frappe
 from frappe.utils import get_datetime, now_datetime
-from .item_links import TABLE, CONFIG_FIELDS, validate_item
+from .common import SETTINGS
+from .item_links import AUTO_LINK_ROLE, TABLE, CONFIG_FIELDS, validate_item
 
 
-def persist(item, row, expected_modified, before=None):
+def check_automatic_permission(row, before):
+    roles = frappe.get_roles()
+    if (AUTO_LINK_ROLE not in roles
+            or frappe.session.user != frappe.db.get_single_value(SETTINGS, 'integration_user')):
+        frappe.throw('Automatic WooCommerce linking requires the configured integration user and WooCommerce Auto Link role',
+                     frappe.PermissionError)
+    if before is not None or not row.get('enabled') or not row.get('sync_stock') or row.get('sync_price') or row.get('clear_sale_price'):
+        frappe.throw('Automatic WooCommerce linking can only create new stock-only links', frappe.PermissionError)
+
+
+def persist(item, row, expected_modified, before=None, automatic=False):
     """Caller owns target lock; SQL Item lock serializes sibling mapping edits.
 
-    Native child validation still enforces manager/parent permissions. A Version
-    records only the changed mapping. Images, names, prices and other children
+    The background job can create one stock-only row with Item Read. Manual
+    linking still requires Item Write and the child controller's manager gate.
+    A Version records only the changed mapping. Images, prices and other children
     are never passed through Item.validate or written back to the database.
     The caller commits this together with its state marker/log, or rolls it back.
     """
-    item.check_permission('write')
+    if automatic:
+        check_automatic_permission(row, before)
+    item.check_permission('read' if automatic else 'write')
     stored=frappe.db.sql('SELECT modified FROM `tabItem` WHERE name=%s FOR UPDATE',(item.name,),as_dict=True)
     if not stored or not expected_modified or get_datetime(stored[0].modified)!=get_datetime(expected_modified):
         raise ValueError('The Item changed; reload it before saving this link')
-    validate_item(item)
     row.set('parent',item.name);row.set('parenttype','Item');row.set('parentfield',TABLE)
     row.set('idx',next(i for i,r in enumerate(item.get(TABLE),1) if r is row))
-    if before is None:
-        row.insert(ignore_permissions=True)
-        data=dict(added=[[TABLE,row.as_dict()]])
-    else:
-        row.save(ignore_permissions=True)
-        changes=[[key,before.get(key),row.get(key)] for key in CONFIG_FIELDS if before.get(key)!=row.get(key)]
-        data=dict(row_changed=[[TABLE,row.idx,row.name,changes]])
+    previous_row = getattr(frappe.flags, 'ws_woo_automatic_row', None)
+    if automatic:
+        frappe.flags.ws_woo_automatic_row = row
+    try:
+        validate_item(item)
+        if before is None:
+            row.insert(ignore_permissions=True)
+            data=dict(added=[[TABLE,row.as_dict()]])
+        else:
+            row.save(ignore_permissions=True)
+            changes=[[key,before.get(key),row.get(key)] for key in CONFIG_FIELDS if before.get(key)!=row.get(key)]
+            data=dict(row_changed=[[TABLE,row.idx,row.name,changes]])
+    finally:
+        if automatic:
+            frappe.flags.ws_woo_automatic_row = previous_row
     changed=now_datetime()
     frappe.db.set_value('Item',item.name,dict(modified=changed,modified_by=frappe.session.user),update_modified=False)
     frappe.get_doc(dict(doctype='Version',ref_doctype='Item',docname=item.name,

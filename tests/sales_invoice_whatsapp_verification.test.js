@@ -13,16 +13,33 @@ async function test(mode){
  const btn={prop:()=>btn};
  const frappe={validated:true,ui:{form:{on:(dt,h)=>handler=h.before_workflow_action},Dialog:function(opts){dialog=this;Object.assign(this,opts);this.show=()=>{};this.hide=()=>{hidden=true;if(this.onhide)this.onhide()};this.get_primary_btn=()=>btn;}},db:{get_doc:()=>mode==='load_failure'?Promise.reject(Error('load')):Promise.resolve(contact),set_value:()=>{saves++;return mode==='save_failure'?Promise.reject(Error('save')):Promise.resolve({})}},call:()=>{calls++;return legacy(mode==='contact_failure'?Promise.reject(Error('contact')):Promise.resolve({message:{status:'success',whatsapp_no:'97330000000'}}))},msgprint:m=>alerts.push(m),show_alert:()=>{},confirm:(msg,yes,no)=>mode==='locked_cancel'?no():yes()};
  vm.runInNewContext(code,{frappe,Promise,Error,console,setTimeout:(f)=>{timers.push(f);return timers.length},clearTimeout:()=>{},__:s=>s});
+ if (mode === 'submitted_complete' || mode === 'submitted_request_cutting') {
+  frm.doc.docstatus = 1;
+ }
+ if (mode === 'draft_request_cutting' || mode === 'submitted_request_cutting') {
+  frm.selected_workflow_action = 'Request Cutting';
+ }
  let outer=handler(frm);outer.then(()=>state='resolved',()=>state='rejected');await tick();
+ if (mode === 'submitted_complete' || mode === 'submitted_request_cutting') {
+  assert.strictEqual(dialog, undefined, mode + ' must not open WhatsApp verification');
+  assert.strictEqual(state, 'resolved', mode + ' must continue the workflow');
+  assert.strictEqual(saves, 0, mode + ' must not save the invoice');
+  assert.strictEqual(calls, 0, mode + ' must not update the contact');
+  console.log('PASS', mode);
+  return;
+ }
  if(dialog){if(mode==='cancel')dialog.hide();else {dialog.primary_action({country_code:'+973 Bahrain',whatsapp_no:'30000000'});if(mode==='double')dialog.primary_action({country_code:'+973 Bahrain',whatsapp_no:'30000000'});}}
  await tick();await tick();
  if(['save_timeout','late_success'].includes(mode)){timers.forEach(f=>f());await tick();}
  if(mode==='late_success'){late();await tick();await tick();}
  const failure=['contact_failure','save_failure','load_failure','cancel','save_timeout','late_success','locked_cancel','locked_failure'].includes(mode);
  assert.strictEqual(state,failure?'rejected':'resolved',mode+' workflow state');
+ if (mode === 'draft_request_cutting' || mode === 'success') {
+  assert.strictEqual(saves, 1, mode + ' must save the verified WhatsApp number');
+ }
  if(failure)assert.strictEqual(frappe.validated,false,mode+' validated');
  if(mode==='double')assert.strictEqual(calls,1,'duplicate contact call');
  if(['dynamic','no_contact','unchanged'].includes(mode))assert.strictEqual(calls,0,mode+' contact untouched');
  console.log('PASS',mode);
 }
-(async()=>{let failed=0;for(const m of ['contact_failure','save_failure','load_failure','cancel','save_timeout','success','double','dynamic','no_contact','unchanged','locked','locked_cancel','locked_failure','late_success']){try{await test(m)}catch(e){failed++;console.log('FAIL',e.message)}}process.exitCode=failed?1:0})()
+(async()=>{let failed=0;for(const m of ['contact_failure','save_failure','load_failure','cancel','save_timeout','success','double','dynamic','no_contact','unchanged','locked','locked_cancel','locked_failure','late_success','draft_request_cutting','submitted_complete','submitted_request_cutting']){try{await test(m)}catch(e){failed++;console.log('FAIL',e.message)}}process.exitCode=failed?1:0})()

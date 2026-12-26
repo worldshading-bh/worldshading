@@ -90,6 +90,33 @@ def validate_expense_workflow(doc, old=None):
     if previous == 'Draft':
         if frappe.session.user != 'Administrator' and MAKER not in frappe.get_roles():
             frappe.throw(_('Only the Accounts Maker can edit a Draft Fixed Expense.'))
-    elif _editable_details(doc) != _editable_details(old):
-        frappe.throw(_('Return the Fixed Expense to Draft before changing its details.'))
+    else:
+        updated, original = _editable_details(doc), _editable_details(old)
+        if (previous == 'Approved' and doc.get('workflow_state') == 'Approved'
+                and updated.get('payment_account') != original.get('payment_account')
+                and can_edit_approved_payment_account()):
+            updated.pop('payment_account', None)
+            original.pop('payment_account', None)
+        if updated != original:
+            frappe.throw(_('Return the Fixed Expense to Draft before changing its details.'))
     # Frappe's native workflow validates the action and the user's transition role.
+
+
+def can_edit_approved_payment_account():
+    return 'Accounts Manager' in frappe.get_roles()
+
+
+@frappe.whitelist(methods=['POST'])
+def update_approved_payment_account(name, payment_account, modified):
+    if not can_edit_approved_payment_account():
+        frappe.throw(_('Only Accounts Managers can change this Payment Account while the expense is Approved.'), frappe.PermissionError)
+    doc = frappe.get_doc('Fixed Expense', name)
+    doc.check_permission('write')
+    if doc.workflow_state != 'Approved':
+        frappe.throw(_('This action is only available for Approved Fixed Expenses.'))
+    if str(doc.modified) != str(modified):
+        frappe.throw(_('This Fixed Expense changed. Reload it before saving.'), frappe.TimestampMismatchError)
+    if not payment_account:
+        frappe.throw(_('Select a Payment Account.'))
+    doc.payment_account = payment_account
+    doc.save()

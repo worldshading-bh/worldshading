@@ -11,10 +11,10 @@ def reject(message,*args,**kwargs):
 class DraftPurchaseTests(unittest.TestCase):
     def draft(self,**values):
         doc=frappe._dict(name='DRAFT-1',company='Example',docstatus=0,supplier='SUP',supplier_name='Supplier',
-            supplier_country='Kuwait',currency='USD',conversion_rate='0.377',base_grand_total='113.100',
+            supplier_country='Kuwait',currency='USD',conversion_rate='0.377',grand_total='300.000',base_grand_total='113.100',
             transaction_date='2026-10-01',eta_date='2026-11-25',customs_required=0,import_vat_required=1,
             payment_schedule=[frappe._dict(due_date='2026-10-15',payment_amount=100),frappe._dict(due_date='2026-12-15',payment_amount=200)])
-        doc.update(values);doc.check_permission=Mock();return doc
+        doc.update(values);doc.check_permission=Mock();doc.precision=Mock(return_value=3);return doc
 
     def load(self,doc):
         with patch.object(frappe,'throw',side_effect=reject),patch.object(report,'authorize') as auth,patch.object(report,'nowdate',return_value='2026-11-18'), \
@@ -37,9 +37,15 @@ class DraftPurchaseTests(unittest.TestCase):
             payment_schedule=[frappe._dict(due_date='2026-11-27',payment_amount='180207.000'),
                               frappe._dict(due_date='2027-02-11',payment_amount='180207.000')])
         result=self.load(doc)
-        self.assertEqual(result['payments'],[dict(date='2026-11-27',amount='18062.148'),dict(date='2027-02-11',amount='18062.148')])
+        self.assertEqual(result['payments'],[dict(date='2026-11-27',amount='18062.148'),dict(date='2027-02-11',amount='18062.147')])
         doc.payment_schedule=[];doc.check_permission.reset_mock()
         self.assertEqual(self.load(doc)['payments'],[dict(date='2026-11-18',amount='36124.295')])
+
+    def test_foreign_schedule_matching_po_total_uses_saved_base_total(self):
+        doc=self.draft(currency='EUR',conversion_rate='0.40687',grand_total='24217.200',
+            base_grand_total='9853.259',payment_schedule=[
+                frappe._dict(due_date='2027-07-09',payment_amount='24217.200')])
+        self.assertEqual(self.load(doc)['payments'],[dict(date='2027-07-09',amount='9853.259')])
 
     def test_local_po_never_adds_port_charges_even_if_flags_set(self):
         result=self.load(self.draft(supplier_country='Bahrain',customs_required=1))

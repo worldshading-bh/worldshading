@@ -7,6 +7,33 @@ from .common import ORDER, settings, mappings, log, lock,start_operation
 from .item_links import normalize
 
 
+def quarantine_order(payload):
+    """Keep identifiable corrupt records visible without importing them."""
+    if not isinstance(payload,dict):
+        return False
+    try:
+        identity = d.number(payload.get('id'))
+        if not 0 < identity <= 2147483647 or identity != int(identity):
+            return False
+    except ValueError:
+        return False
+    name = str(int(identity))
+    with lock('order:'+name):
+        inbox = (frappe.get_doc(ORDER,name) if frappe.db.exists(ORDER,name)
+                 else frappe.get_doc(dict(doctype=ORDER,woo_order_id=int(identity))))
+        if inbox.status != 'Ignored':
+            # Do not replace a valid snapshot with data of unknown freshness.
+            if not inbox.payload:
+                inbox.payload = json.dumps(payload,ensure_ascii=False)
+            inbox.status = 'Needs Review'
+            inbox.attempts = settings().max_attempts
+            inbox.next_retry = None
+            inbox.error = d.INVALID_WOO_ORDER
+            inbox.save(ignore_permissions=True)
+        frappe.db.commit()
+    return True
+
+
 def store_payload(payload):
     order_id = d.validate_source_order(payload)
     name = str(order_id)
@@ -19,8 +46,9 @@ def store_payload(payload):
         if not isinstance(previous,dict):previous=None
     except (ValueError,TypeError):
         previous=None  # A fresh authenticated Woo event can repair a corrupt inbox copy.
-    changed = previous is None or d.order_fingerprint(previous) != d.order_fingerprint(payload) or inbox.woo_status != payload.get('status')
-    if changed:
+    changed = (previous is None or d.order_fingerprint(previous) != d.order_fingerprint(payload)
+               or inbox.woo_status != payload.get('status') or inbox.get('error') == d.INVALID_WOO_ORDER)
+    if changed and inbox.status!='Ignored':
         inbox.status='Pending'; inbox.attempts=0; inbox.next_retry=None
     inbox.payload = json.dumps(payload, ensure_ascii=False)
     inbox.woo_status = payload.get('status')
@@ -150,6 +178,8 @@ def import_order(payload):
             frappe.db.commit()
             return {'status':inbox.status,'sales_order':inbox.sales_order,'error':inbox.error,'retry_deferred':True}
         inbox.attempts = int(inbox.attempts or 0) + 1
+        prior_link = {field: inbox.get(field) for field in ('sales_order','erp_modified','fingerprint')}
+        unchanged = False
         frappe.db.sql('SAVEPOINT ws_woo_order')
         try:
             parsed = d.prepare_order(payload, config.currency)
@@ -164,21 +194,25 @@ def import_order(payload):
                 frappe.db.set_value('Sales Order', inbox.sales_order, {
                     'ws_woo_status':payload.get('status'),'ws_woo_paid':1 if payload.get('date_paid') or payload.get('date_paid_gmt') else 0,
                     'ws_woo_payment_method':payload.get('payment_method') or ''}, update_modified=False)
-                inbox.status='Imported'; inbox.error=None; inbox.next_retry=None
-                inbox.save(ignore_permissions=True); frappe.db.commit()
-                return {'status':'Unchanged','sales_order':inbox.sales_order}
-            so = build_sales_order(payload,config,inbox,parsed)
-            inbox.sales_order=so.name; inbox.erp_modified=so.modified; inbox.fingerprint=fingerprint
+                unchanged = True
+            else:
+                so = build_sales_order(payload,config,inbox,parsed)
+                inbox.sales_order=so.name; inbox.erp_modified=so.modified; inbox.fingerprint=fingerprint
+                log('Order import',payload['id'],'Success','Imported as draft '+so.name,{'grand_total':so.grand_total,'currency':so.currency})
             inbox.status='Imported'; inbox.error=None; inbox.next_retry=None
-            log('Order import',payload['id'],'Success','Imported as draft '+so.name,{'grand_total':so.grand_total,'currency':so.currency})
+            inbox.save(ignore_permissions=True)
         except Exception as exc:
             frappe.db.sql('ROLLBACK TO SAVEPOINT ws_woo_order')
+            unchanged = False
+            for field, value in prior_link.items():
+                inbox.set(field, value)
             inbox.status = 'Needs Review' if isinstance(exc, (ValueError,frappe.ValidationError)) else 'Failed'
             inbox.error=str(exc)[:1000]
             inbox.next_retry=add_to_date(now_datetime(),seconds=d.retry_delay(inbox.attempts)) if inbox.attempts < config.max_attempts else None
             log('Order import',payload['id'],'Failed',inbox.error)
-        inbox.save(ignore_permissions=True); frappe.db.commit()
-        return {'status':inbox.status,'sales_order':inbox.sales_order,'error':inbox.error}
+            inbox.save(ignore_permissions=True)
+        frappe.db.commit()
+        return {'status':'Unchanged' if unchanged else inbox.status,'sales_order':inbox.sales_order,'error':inbox.error}
 
 
 def retry_due(force=False):

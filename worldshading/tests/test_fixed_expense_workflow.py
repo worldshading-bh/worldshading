@@ -13,7 +13,8 @@ from worldshading.worldshading.doctype.fixed_expense.fixed_expense import FixedE
 
 def expense(state='Draft', status='Active', amount=100):
     fields = [frappe._dict(fieldname='status', fieldtype='Select', read_only=1),
-              frappe._dict(fieldname='accounts', fieldtype='Table')]
+              frappe._dict(fieldname='accounts', fieldtype='Table'),
+              frappe._dict(fieldname='payment_account', fieldtype='Link')]
     row = frappe._dict(net_amount=amount, account='Rent')
     row.meta = SimpleNamespace(fields=[frappe._dict(fieldname='net_amount', fieldtype='Currency'),
                                       frappe._dict(fieldname='account', fieldtype='Link')])
@@ -59,6 +60,24 @@ class TestFixedExpenseWorkflow(unittest.TestCase):
             validate_expense_workflow(expense(target), old)
             with self.assertRaises(ValueError):
                 validate_expense_workflow(expense(target, amount=125), old)
+
+    def test_approved_payment_account_only_edit(self):
+        old = expense('Approved')
+        changed = expense('Approved')
+        changed.payment_account = 'Bank - WS'
+        for role in ['Maker - ACC (Workflow)', 'Checker - ACC (Workflow)', 'Approver - ACC (Workflow)']:
+            with patch.object(frappe, 'get_roles', return_value=[role]):
+                with self.assertRaises(ValueError):
+                    validate_expense_workflow(changed, old)
+        with patch.object(frappe, 'get_roles', return_value=['Accounts Manager']):
+            validate_expense_workflow(changed, old)
+            changed.workflow_state = 'Draft'
+            with self.assertRaises(ValueError):
+                validate_expense_workflow(changed, old)
+            changed.workflow_state = 'Approved'
+            changed.accounts[0].net_amount = 125
+            with self.assertRaises(ValueError):
+                validate_expense_workflow(changed, old)
 
     def test_workflow_stays_non_submitted_and_has_return_actions(self):
         definition = workflow_definition()

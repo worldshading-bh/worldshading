@@ -3,9 +3,25 @@ import unittest
 from unittest.mock import Mock
 from adapter_support import adapter
 from test_item_links import Doc
+from test_linking import Item
 
 
 class OrderReviewTests(unittest.TestCase):
+    def test_final_inbox_save_failure_rolls_back_order_and_restores_link_fields(self):
+        with adapter('orders') as (module, frappe, common, unused):
+            common.settings.return_value=Doc(currency='BHD',max_attempts=1,order_since='2026-10-01 00:00:00')
+            frappe.ValidationError=ValueError
+            inbox=Item(status='Pending',attempts=0,sales_order=None,erp_modified=None,fingerprint=None)
+            inbox.save=Mock(side_effect=[RuntimeError('inbox save failed'),None])
+            module.store_payload=Mock(return_value=(inbox,True))
+            module.build_sales_order=Mock(return_value=Doc(name='DRAFT',modified='new',grand_total=1,currency='BHD'))
+            order=dict(id=123,status='processing',currency='BHD',total='1',date_created_gmt='2026-10-29T10:00:00',
+                       line_items=[dict(product_id=10,quantity=1,total='1')])
+            result=module.import_order(order)
+            self.assertEqual(result['status'],'Failed')
+            self.assertIsNone(result['sales_order'])
+            self.assertIsNone(inbox.fingerprint)
+            frappe.db.sql.assert_any_call('ROLLBACK TO SAVEPOINT ws_woo_order')
     def test_new_woo_payload_repairs_corrupt_stored_payload(self):
         with adapter('orders') as (module,frappe,common,unused):
             record=Doc(name='123',payload='{bad',source_modified=None,save=Mock(),status='Needs Review')

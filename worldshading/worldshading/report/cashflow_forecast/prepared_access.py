@@ -6,7 +6,10 @@ cached results, so its normal authorization must also run on retrieval/export.
 import frappe
 from frappe import _
 
-from .cashflow_forecast import authorize, get_prepared_filters, resolve_accounts, get_overdue_commitments, normalize_generation_filters, selected_accounts
+from .cashflow_forecast import (
+    authorize, get_prepared_filters, resolve_accounts, get_overdue_commitments,
+    normalize_excluded_accounts, normalize_generation_filters, selected_accounts,
+)
 
 REPORT = 'Cashflow Forecast'
 
@@ -97,6 +100,12 @@ def check_payroll_access(result):
 def run(report_name, filters=None, user=None, ignore_prepared_report=False, custom_columns=None):
     from frappe.desk.query_report import run as original
     cashflow = guard_request(report_name, filters, user)
+    if cashflow and filters and not ignore_prepared_report and not custom_columns:
+        values = frappe.parse_json(filters) if isinstance(filters, str) else filters
+        if not values.get('prepared_report_name'):
+            filters = dict(values)
+            # Frappe v12 finds prepared reports by exact serialized filters.
+            filters['excluded_accounts'] = normalize_excluded_accounts(values.get('excluded_accounts'))
     result = original(report_name, filters, user, ignore_prepared_report, custom_columns)
     if cashflow:
         if result.get('doc'):

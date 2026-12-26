@@ -5,6 +5,23 @@ from .domain import number
 LINK='WS WooCommerce Item Link'
 TABLE='ws_woocommerce_links'
 CONFIG_FIELDS=['name','enabled','product_id','variation_id','sku','sale_uom','sync_stock','sync_price','clear_sale_price']
+AUTO_LINK_ROLE = 'WooCommerce Auto Link'
+
+
+def item_workflow_state_field():
+    from frappe.model.workflow import get_workflow_name, get_workflow_state_field
+    name = get_workflow_name('Item')
+    return get_workflow_state_field(name) if name else None
+
+
+class AwaitingItemApproval(ValueError):
+    pass
+
+
+def automatic_row(item):
+    row = getattr(frappe.flags, 'ws_woo_automatic_row', None)
+    if row is not None and row.get('parent') == item.name:
+        return row
 
 
 def normalize(item, row):
@@ -34,7 +51,9 @@ def validate_item(item, method=None):
         previous=frappe.get_all(LINK,filters=dict(parent=item.name,parenttype='Item',parentfield=TABLE),fields=CONFIG_FIELDS)
         def signature(values):
             return sorted(tuple(str(row.get(field) or '') for field in CONFIG_FIELDS) for row in values)
-        if signature(previous)!=signature(rows):
+        allowed = automatic_row(item)
+        unchanged = [row for row in rows if row is not allowed]
+        if signature(previous)!=signature(unchanged):
             frappe.throw('System Manager access is required to change WooCommerce links',frappe.PermissionError)
     targets=set();stock_links=0
     for row in rows:

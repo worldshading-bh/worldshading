@@ -19,6 +19,32 @@ frappe.ui.form.on("Service Visit", {
 			show_booking_dialog(frm);
 		});
 
+		if (frm.doc.docstatus === 1 && frm.doc.date && frm.doc.time
+			&& ["Scheduled", "Pending Confirmation", "Ready To Visit"].includes(frm.doc.workflow_state)
+			&& frappe.perm.get_perm(frm.doctype, frm.doc)[0].write) {
+			frm.add_custom_button(__("Send Reschedule WhatsApp"), function () {
+				const {name, date, time} = frm.doc;
+				frappe.confirm(
+					__("Send the customer a WhatsApp reschedule message for {0}, {1}?", [
+						ws_escape_html(frappe.datetime.str_to_user(date)),
+						ws_escape_html(time)
+					]),
+					function () {
+						frappe.call({
+							method: "worldshading.worldshading.doctype.service_visit.service_visit.send_reschedule_whatsapp",
+							args: {docname: name, date, time},
+							freeze: true,
+							callback(r) {
+								if (r.message === "Queued") {
+									frappe.show_alert({message: __("Reschedule WhatsApp queued"), indicator: "green"});
+								}
+							}
+						});
+					}
+				);
+			});
+		}
+
 		if (!frm.is_new() && frm.doc.workflow_state === "Pending Payment") {
 			frm.add_custom_button(__("Payment Entry"), function () {
 				frappe.model.open_mapped_doc({

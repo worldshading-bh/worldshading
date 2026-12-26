@@ -33,6 +33,26 @@ class TestQuotationDiscountDetails(unittest.TestCase):
 		})
 
 	@patch.object(quotation_discount_details.frappe, "get_all")
+	def test_campaign_savings_are_attributed_to_the_pricing_rule(self, get_all):
+		get_all.return_value = [{
+			"name": "PR-CAMPAIGN", "title": "PSA Rate - CAMPAIGN",
+			"price_or_product_discount": "Price", "rate_or_discount": "Rate",
+			"currency": "BHD", "rate": 8
+		}]
+		doc = self._quotation([frappe._dict({
+			"item_code": "CAMPAIGN", "qty": 2, "rate": 8, "price_list_rate": 8,
+			"regular_price_list_rate": 10, "pricing_rules": '["PR-CAMPAIGN"]'
+		})])
+		doc.currency = "BHD"
+
+		quotation_discount_details.set_discount_calculation_details(doc)
+
+		row = doc.discount_calculation_details[0]
+		self.assertEqual(row.pricing_rule_discount, 20)
+		self.assertEqual(row.special_price_list_discount, 0)
+		self.assertIn("set the unit price", row.explanation)
+
+	@patch.object(quotation_discount_details.frappe, "get_all")
 	def test_mixed_rule_shows_special_and_combined_quantity_discounts(self, get_all):
 		get_all.return_value = [{
 			"name": "PVC Mixed Qty",

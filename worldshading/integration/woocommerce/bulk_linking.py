@@ -51,33 +51,68 @@ def candidate(target):
     return result
 
 
-def catalog_chunk(config,client,page=1,variation_page=1):
+def catalog_chunk(config,client,page=1,variation_page=1,continue_on_error=False,parent_pages=None):
     page,variation_page=_id(page),_id(variation_page)
     if page>100000 or variation_page>1000:raise ValueError('Catalog cursor is out of range')
-    parents=client.get('products',dict(context='edit',per_page=1,page=page,orderby='id',order='asc'))
-    if not isinstance(parents,list) or len(parents)>1:raise ValueError('Invalid catalog response')
+    if parent_pages is None:
+        parents=client.get('products',dict(context='edit',per_page=1,page=page,orderby='id',order='asc'))
+        if not isinstance(parents,list) or len(parents)>1:raise ValueError('Invalid catalog response')
+    else:
+        size = 25
+        index, offset = divmod(page-1,size)
+        if index not in parent_pages:
+            batch = client.get('products',dict(context='edit',per_page=size,page=index+1,orderby='id',order='asc'))
+            if not isinstance(batch,list) or len(batch)>size:
+                raise ValueError('Invalid catalog response')
+            parent_pages[index] = batch
+        parents = parent_pages[index][offset:offset+1]
     if not parents:return dict(rows=[],done=True,page=page,variation_page=variation_page)
     parent=parents[0]
-    pid=_id(parent.get('id'))
+    try:
+        pid=_id(parent.get('id'))
+    except (ValueError,TypeError,AttributeError) as exc:
+        if not continue_on_error:
+            raise
+        return failed_catalog_parent(page,'Invalid catalog product: '+str(exc))
     variable=parent.get('type')=='variable'
     rows=client.get('products/%s/variations'%pid,dict(context='edit',per_page=25,page=variation_page,orderby='id',order='asc')) if variable else [parent]
-    if not isinstance(rows,list) or len(rows)>25:raise ValueError('Invalid variation response')
+    if not isinstance(rows,list) or len(rows)>25:
+        if not continue_on_error:
+            raise ValueError('Invalid variation response')
+        return failed_catalog_parent(page,'Invalid variation response',pid)
     results=[]
     for row in rows:
-        vid=_id(row.get('id')) if variable else 0
-        # Standalone products normally have parent_id=0. Only variation rows
-        # must belong to the parent whose variations endpoint was requested.
-        if variable and row.get('parent_id') not in (None,pid):raise ValueError('Variation belongs to another parent')
-        sku=row.get('sku')
-        if not isinstance(sku,str):raise ValueError('Invalid WooCommerce SKU')
-        target=dict(product_id=pid,variation_id=vid,sku=sku,source_host=urlsplit(config.store_url).netloc,
-                    sku_inherited=bool(variable and (not sku or sku==parent.get('sku'))),
-                    label=(parent.get('name') or str(pid)) + (' / '+', '.join(str(a.get('option') or '') for a in row.get('attributes') or []) if variable else ''))
-        if parent.get('type') not in ('simple','variable'):
-            results.append(dict(target,status='Skipped',reason='Unsupported product type'));continue
-        results.append(candidate(target))
+        try:
+            results.append(catalog_candidate(config, parent, row, pid, variable))
+        except (ValueError, TypeError, AttributeError, frappe.PermissionError) as exc:
+            if not continue_on_error:
+                raise
+            results.append(dict(status='Failed', product_id=pid,
+                                variation_id=row.get('id') if variable and isinstance(row,dict) else 0,
+                                reason=str(exc) or type(exc).__name__))
     more=variable and len(rows)==25
     return dict(source_host=urlsplit(config.store_url).netloc,rows=results,done=False,page=page if more else page+1,variation_page=variation_page+1 if more else 1)
+
+
+def failed_catalog_parent(page, reason, product_id=None):
+    return dict(rows=[dict(status='Failed', product_id=product_id or 'page-%s' % page,
+                           variation_id=0, reason=reason)],
+                done=False, page=page+1, variation_page=1)
+
+
+def catalog_candidate(config, parent, row, pid, variable):
+    vid=_id(row.get('id')) if variable else 0
+    if variable and row.get('parent_id') not in (None,pid):
+        raise ValueError('Variation belongs to another parent')
+    sku=row.get('sku')
+    if not isinstance(sku,str):
+        raise ValueError('Invalid WooCommerce SKU')
+    target=dict(product_id=pid,variation_id=vid,sku=sku,source_host=urlsplit(config.store_url).netloc,
+                sku_inherited=bool(variable and (not sku or sku==parent.get('sku'))),
+                label=(parent.get('name') or str(pid)) + (' / '+', '.join(str(a.get('option') or '') for a in row.get('attributes') or []) if variable else ''))
+    if parent.get('type') not in ('simple','variable'):
+        return dict(target,status='Skipped',reason='Unsupported product type')
+    return candidate(target)
 
 
 @frappe.whitelist()
@@ -87,7 +122,7 @@ def preview(page=1,variation_page=1):
     return catalog_chunk(config,from_settings(config),page,variation_page)
 
 
-def create_match(config,client,review):
+def create_match(config,client,review,automatic=False):
     if review.get('source_host')!=urlsplit(config.store_url).netloc:
         raise ValueError('Preview belongs to a different store; start a new preview')
     pid,vid=_id(review.get('product_id')),_id(review.get('variation_id'),zero=True)
@@ -104,11 +139,10 @@ def create_match(config,client,review):
         if any(current.get(key)!=review.get(key) for key in ('item_code','sale_uom','modified')):
             raise ValueError('Item or selling UOM changed; preview again')
         item=frappe.get_doc('Item',current['item_code'])
-        item.check_permission('write')
         # The scoped writer retains permission, timestamp and mapping validation.
         if str(item.modified)!=current['modified']:raise ValueError('Item changed; preview again')
         row=item.append(TABLE,dict(product_id=pid,variation_id=vid,sku=sku,sale_uom=current['sale_uom'],enabled=1,sync_stock=1,sync_price=0,clear_sale_price=0))
-        persist(item,row,current['modified'])
+        persist(item,row,current['modified'],automatic=automatic)
         # A new active mapping is eligible for the normal stock worker. No remote writes here.
         from .changes import mark_items
         mark_items([item.name],'stock')
@@ -117,15 +151,16 @@ def create_match(config,client,review):
         return dict(status='Linked',item_code=item.name,sale_uom=current['sale_uom'])
 
 
-def apply_rows(config,client,rows):
+def apply_rows(config,client,rows,automatic=False):
     results=[]
     for row in rows:
         try:
-            result=create_match(config,client,row)
+            result=create_match(config,client,row,automatic=automatic)
         except Exception as exc:
             frappe.db.rollback()
-            result=dict(status='Failed',reason=str(exc))
-            log('Item linking',row.get('item_code') or '%s:%s'%(row.get('product_id'),row.get('variation_id')),'Failed',str(exc))
+            reason = str(exc) or ('ERP Item permission denied' if isinstance(exc, frappe.PermissionError) else type(exc).__name__)
+            result=dict(status='Failed',reason=reason)
+            log('Item linking',row.get('item_code') or '%s:%s'%(row.get('product_id'),row.get('variation_id')),'Failed',reason)
             frappe.db.commit()
         results.append(dict(row,result=result,status=result['status'],reason=result.get('reason','')))
     return dict(rows=results)
@@ -152,22 +187,32 @@ def recover(config):
         due=cursor.get('next_scan')
         if due and get_datetime(due)>now_datetime():return dict(skipped=True)
         client=from_settings(config);started=monotonic();results=[]
-        for unused in range(10):
-            chunk=catalog_chunk(config,client,cursor.get('page',1),cursor.get('variation_page',1))
-            ready=[r for r in chunk['rows'] if r['status']=='Ready']
-            outcome=dict(rows=[])
+        parent_pages = {}
+        for unused in range(25):
+            chunk=catalog_chunk(config,client,cursor.get('page',1),cursor.get('variation_page',1),
+                                continue_on_error=True,parent_pages=parent_pages)
+            discovery_failures = [row for row in chunk['rows'] if row['status']=='Failed']
+            results.extend(discovery_failures)
+            # Woo returns targets in ID order. Keep the last attempted ID so
+            # successful or failed rows cannot consume the next run's budget again.
+            after = cursor.get('after_variation_id', -1)
+            ready = [row for row in chunk['rows'] if row['status']=='Ready' and row['variation_id'] > after]
+            attempted = 0
             for row in ready:
-                # Discovery may consume the budget. Always allow one candidate
-                # so a slow but healthy catalog cannot starve this cursor forever.
-                if outcome['rows'] and monotonic()-started>=60:break
-                outcome['rows'].extend(apply_rows(config,client,[row])['rows'])
-            results.extend(outcome['rows'])
-            if len(outcome['rows'])<len(ready):break
-            # Transient failures retry this chunk, idempotently preserving successes.
-            if any(r['status']=='Failed' for r in outcome['rows']):break
-            cursor=dict(page=chunk['page'],variation_page=chunk['variation_page'])
-            if chunk['done']:cursor=dict(page=1,variation_page=1,next_scan=str(now_datetime()+timedelta(hours=1)))
+                if attempted and monotonic()-started>=60:
+                    break
+                results.extend(apply_rows(config,client,[row],automatic=True)['rows'])
+                attempted += 1
+            partial = attempted < len(ready)
+            if partial:
+                cursor['after_variation_id'] = ready[attempted-1]['variation_id']
+            elif chunk['done']:
+                cursor=dict(page=1,variation_page=1,next_scan=str(now_datetime()+timedelta(hours=1)))
+            else:
+                cursor=dict(page=chunk['page'],variation_page=chunk['variation_page'])
+            for row in discovery_failures:
+                log('Item linking','%s:%s'%(row['product_id'],row['variation_id']),'Failed',row['reason'])
             frappe.db.set_value(SETTINGS,SETTINGS,'sku_link_cursor',json.dumps(cursor),update_modified=False)
             frappe.db.commit()
-            if chunk['done'] or monotonic()-started>=60:break
+            if partial or chunk['done'] or monotonic()-started>=60:break
         return dict(rows=results)

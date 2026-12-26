@@ -1,6 +1,9 @@
 from __future__ import unicode_literals
 
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
+from base64 import b64decode
+from io import BytesIO
+from zipfile import ZipFile
 import hashlib
 import json
 
@@ -530,12 +533,14 @@ def _get_bulk_pricing_rule_summary(prepared_report, item_codes, rule_mode="combi
 		rule_mode, rule_set_name, mixed_conditions
 	)
 	conflicts = _find_pricing_rule_conflicts(specs)
-	if conflicts:
+	if conflicts and rule_mode != "combined":
 		frappe.throw("Conflicting active Pricing Rules must be resolved first: {0}".format(
 			"; ".join(conflicts)
 		))
 	entries = []
 	counts = {"create": 0, "update": 0, "unchanged": 0}
+	if conflicts:
+		counts["conflicts"] = conflicts
 	for spec in specs:
 		target = _get_pricing_rule_target(spec["title"], spec.get("legacy_title"))
 		action = "Create" if target is None else (
@@ -576,10 +581,35 @@ def _apply_final_tier_discounts(specs, provided):
 
 
 @frappe.whitelist()
-def preview_bulk_pricing_rule_update(prepared_report_name=None, item_codes=None):
+def preview_bulk_pricing_rule_update(prepared_report_name=None, item_codes=None, fixed_rate=0):
 	prepared_report = _get_prepared_pricing_report(prepared_report_name)
 	raw_item_codes = frappe.parse_json(item_codes) if isinstance(item_codes, str) else item_codes
-	item_codes = _normalize_update_item_codes(raw_item_codes)
+	if cint(fixed_rate):
+		codes = _normalize_update_item_codes(raw_item_codes, limit=None)
+		if not codes or len(codes) > 500:
+			frappe.throw("Select between 1 and 500 Items")
+		if not frappe.has_permission("Pricing Rule", "create"):
+			frappe.throw("You do not have permission to create Pricing Rules", frappe.PermissionError)
+		upload = prepared_report.filters.get("uploaded_item_codes")
+		if upload:
+			_validate_uploaded_update_scope(upload, codes)
+		rows, items, currency = _get_bulk_pricing_rule_context(prepared_report, codes)
+		tiers = len(prepared_report.filters.get("tiers") or [])
+		if not tiers:
+			frappe.throw("The saved Prepared Report has no quantity pricing tiers")
+		result = []
+		for code in codes:
+			entry = {"item_code": code, "item_name": items[code].item_name}
+			for index in range(1, tiers + 1):
+				field = "tier_{0}_net".format(index)
+				entry[field] = rows[code].get(field)
+			result.append(entry)
+		return {"items": result, "tiers": tiers}
+	upload = prepared_report.filters.get("uploaded_item_codes")
+	limit = None if upload else PRICING_RULE_UPDATE_LIMIT
+	item_codes = _normalize_update_item_codes(raw_item_codes, limit)
+	if upload:
+		_validate_uploaded_update_scope(upload, item_codes)
 	if not item_codes:
 		frappe.throw("There are no report Items available for Pricing Rule update")
 	if not frappe.has_permission("Pricing Rule", "read"):
@@ -589,7 +619,7 @@ def preview_bulk_pricing_rule_update(prepared_report_name=None, item_codes=None)
 	if not tiers:
 		frappe.throw("The saved Prepared Report has no quantity pricing tiers")
 	classification = classify_updateable_pricing_groups(
-		list(rows_by_item.values()), item_codes, PRICING_RULE_UPDATE_LIMIT
+		list(rows_by_item.values()), item_codes, limit
 	)
 	blocked_groups = classification["blocked_groups"]
 	blocked_codes = set(
@@ -616,7 +646,7 @@ def preview_bulk_pricing_rule_update(prepared_report_name=None, item_codes=None)
 		"items": item_entries, "tiers": len(tiers), "skipped": skipped,
 		"blocked_groups": blocked_groups,
 		"default_rule_set_name": _default_pricing_rule_set_name(prepared_report),
-		"limited_to_first_50": len(raw_item_codes or []) > PRICING_RULE_UPDATE_LIMIT}
+		"limited_to_first_50": bool(limit and len(raw_item_codes or []) > limit)}
 
 
 def _build_pricing_rule_item_preview(item_codes, rows_by_item, items, filters):
@@ -665,12 +695,17 @@ def preview_bulk_pricing_rule_summary(preview_token=None, item_codes=None, rule_
 	payload = frappe.parse_json(payload) if isinstance(payload, str) else payload
 	if not isinstance(payload, dict) or payload.get("user") != frappe.session.user:
 		frappe.throw("The Pricing Rule update preview is invalid or expired")
-	selected = _normalize_update_item_codes(item_codes)
+	prepared_report = _get_prepared_pricing_report(payload.get("prepared_report"))
+	upload = prepared_report.filters.get("uploaded_item_codes")
+	selected = _normalize_update_item_codes(item_codes, None if upload else PRICING_RULE_UPDATE_LIMIT)
 	eligible = payload.get("eligible_item_codes") or []
 	if not selected or any(item_code not in eligible for item_code in selected):
 		frappe.throw("Select at least one valid Item for Pricing Rule update")
-	prepared_report = _get_prepared_pricing_report(payload.get("prepared_report"))
 	rule_mode = _normalize_pricing_rule_mode(rule_mode)
+	if upload:
+		_validate_uploaded_update_scope(upload, selected)
+		if rule_mode != "combined" and len(selected) > PRICING_RULE_UPDATE_LIMIT:
+			frappe.throw("Choose Combined mode or select up to 50 Items")
 	rule_set_name = str(rule_set_name or "").strip()
 	if not rule_set_name:
 		frappe.throw("Rule Set Name is required")
@@ -686,7 +721,7 @@ def preview_bulk_pricing_rule_summary(preview_token=None, item_codes=None, rule_
 	return {"token": preview_token, "prepared_report": prepared_report.name,
 		"entries": entries, "counts": counts, "selected_item_count": len(selected),
 		"rule_mode": rule_mode, "rule_set_name": rule_set_name,
-		"mixed_conditions": mixed_conditions}
+		"mixed_conditions": mixed_conditions, "conflicts": counts.get("conflicts", [])}
 
 
 @frappe.whitelist()
@@ -702,6 +737,8 @@ def execute_bulk_pricing_rule_update(preview_token=None, tier_discounts=None):
 		frappe.throw("Review the selected Items before updating Pricing Rules")
 	prepared_report = _get_prepared_pricing_report(payload.get("prepared_report"))
 	config = payload.get("rule_config") or {}
+	if (prepared_report.filters or {}).get("uploaded_item_codes"):
+		_validate_uploaded_update_scope(prepared_report.filters["uploaded_item_codes"], selected)
 	specs, entries, counts = _get_bulk_pricing_rule_summary(
 		prepared_report, selected, config.get("rule_mode"), config.get("rule_set_name"),
 		config.get("mixed_conditions")
@@ -709,7 +746,7 @@ def execute_bulk_pricing_rule_update(preview_token=None, tier_discounts=None):
 	provided = frappe.parse_json(tier_discounts) if isinstance(tier_discounts, str) else tier_discounts
 	_apply_final_tier_discounts(specs, provided)
 	conflicts = _find_pricing_rule_conflicts(specs)
-	if conflicts:
+	if conflicts and config.get("rule_mode") != "combined":
 		frappe.throw("Conflicting active Pricing Rules must be resolved first: {0}".format(
 			"; ".join(conflicts)
 		))
@@ -746,6 +783,11 @@ def execute_bulk_pricing_rule_update(preview_token=None, tier_discounts=None):
 			doc.save()
 			updated += 1
 		_add_pricing_rule_update_comment(doc, prepared_report.name, spec)
+		if conflicts:
+			doc.add_comment("Comment", "Combined Pricing Rule update contains overlaps. "
+				"Review Priority on the applicable rules. Higher priority wins when discounts do not stack. "
+				"Check Apply Multiple Pricing Rules and verify the selling price. "
+				"Conflicts in this update: {0}".format(escape_html("; ".join(conflicts))))
 		affected.append(doc.name)
 		notification_changes.append({
 			"rule_name": doc.name,
@@ -760,7 +802,130 @@ def execute_bulk_pricing_rule_update(preview_token=None, tier_discounts=None):
 	cache.delete_value(cache_key)
 	return {"prepared_report": prepared_report.name, "created": created,
 		"updated": updated, "unchanged": unchanged, "pricing_rules": affected,
-		"notification_note": notification_note}
+		"notification_note": notification_note, "conflicts": conflicts}
+
+
+@frappe.whitelist()
+def preview_fixed_rate_campaign(prepared_report_name, item_codes, start, end, priority, mode="separate"):
+	if not frappe.has_permission("Pricing Rule", "create"):
+		frappe.throw("You do not have permission to create Pricing Rules", frappe.PermissionError)
+	report = _get_prepared_pricing_report(prepared_report_name)
+	codes = _normalize_update_item_codes(frappe.parse_json(item_codes), limit=None)
+	if not codes or len(codes) > 500:
+		frappe.throw("Select between 1 and 500 Items")
+	if report.filters.get("uploaded_item_codes"):
+		_validate_uploaded_update_scope(report.filters["uploaded_item_codes"], codes)
+	if not start or not end or getdate(start) > getdate(end) or str(priority) not in map(str, range(1, 21)):
+		frappe.throw("Enter a valid campaign date range and a Priority from 1 to 20")
+	rows, items, currency = _get_bulk_pricing_rule_context(report, codes)
+	tiers = report.filters.get("tiers") or []
+	if not tiers or mode not in ("separate", "same_rate"):
+		frappe.throw("Choose a grouping mode and use a strategy with quantity tiers")
+	entries, skipped = [], []
+	for index, tier in enumerate(tiers, 1):
+		groups = {}
+		for code in codes:
+			rate = quantize_money(rows[code].get("tier_{0}_net".format(index)))
+			if rate <= 0:
+				skipped.append("{0} (Tier {1})".format(code, index))
+				continue
+			uom = items[code].stock_uom
+			key = (str(rate), uom, code if mode == "separate" else "")
+			groups.setdefault(key, []).append({"item_code": code, "uom": uom})
+		for (rate, uom, code), members in groups.items():
+			entries.append({"items": members, "rate": rate, "tier": index,
+				"minimum": tier["minimum"], "maximum": tier.get("maximum"), "uom": uom})
+	if len(entries) > 2000:
+		frappe.throw("Select fewer Items or group by the same rate (maximum 2,000 rules)")
+	plan = {"entries": entries, "skipped": skipped,
+		"start": str(getdate(start)), "end": str(getdate(end)), "priority": cint(priority),
+		"company": report.filters["company"], "currency": currency, "report": report.name}
+	plan["conflicts"] = _fixed_rate_overlaps(plan)
+	token = frappe.generate_hash(length=32)
+	frappe.cache().set_value(_item_price_preview_cache_key(frappe.session.user, token) + ":campaign",
+		plan, expires_in_sec=600)
+	return dict(plan, token=token)
+
+
+def _fixed_rate_overlaps(plan):
+	codes = sorted({item["item_code"] for entry in plan["entries"] for item in entry["items"]})
+	if not codes:
+		return []
+	children = frappe.get_all("Pricing Rule Item Code", filters={"item_code": ["in", codes]},
+		fields=["parent", "item_code"])
+	by_rule = {}
+	for child in children:
+		by_rule.setdefault(child.parent, []).append(child.item_code)
+	if not by_rule:
+		return []
+	rules = frappe.get_all("Pricing Rule",
+		filters={"name": ["in", list(by_rule)], "disable": 0, "selling": 1},
+		fields=["name", "company", "valid_from", "valid_upto", "min_qty", "max_qty",
+			"priority", "apply_multiple_pricing_rules"])
+	return [{"rule": row.name, "priority": cint(row.priority), "items": by_rule[row.name],
+		"blocking": cint(row.priority) >= plan["priority"] or bool(row.apply_multiple_pricing_rules)}
+		for row in rules if row.company in (None, "", plan["company"])
+		and any(_ranges_overlap(to_decimal(entry["minimum"]),
+			to_decimal(entry["maximum"]) if entry["maximum"] else None,
+			to_decimal(row.min_qty), to_decimal(row.max_qty) if row.max_qty else None)
+			for entry in plan["entries"])
+		and (not row.valid_from or getdate(row.valid_from) <= getdate(plan["end"]))
+		and (not row.valid_upto or getdate(row.valid_upto) >= getdate(plan["start"]))]
+
+
+@frappe.whitelist()
+def enqueue_fixed_rate_campaign(token):
+	cache = frappe.cache()
+	key = _item_price_preview_cache_key(frappe.session.user, str(token))
+	with cache.lock(cache.make_key(key + ":submit"), timeout=30, blocking_timeout=2):
+		if cache.get_value(key + ":status"):
+			return
+		plan = cache.get_value(key + ":campaign")
+		if not plan or not plan["entries"]:
+			frappe.throw("Preview the campaign again before creating rules")
+		if any(row["blocking"] for row in plan["conflicts"]):
+			frappe.throw("Resolve the displayed priority or stacking conflicts and preview again")
+		cache.set_value(key + ":status", {"state": "Queued"}, expires_in_sec=86400)
+		try:
+			frappe.enqueue(_create_fixed_rate_campaign, queue="long", timeout=1800,
+				plan=plan, status_key=key + ":status")
+		except Exception:
+			cache.delete_value(key + ":status")
+			raise
+
+
+def _create_fixed_rate_campaign(plan, status_key):
+	cache = frappe.cache()
+	try:
+		report = _get_prepared_pricing_report(plan["report"])
+		codes = sorted({item["item_code"] for entry in plan["entries"] for item in entry["items"]})
+		items = _get_update_items(codes)
+		if any(row["blocking"] for row in _fixed_rate_overlaps(plan)):
+			frappe.throw("An overlapping rule has a conflicting priority or allows stacking")
+		for entry in plan["entries"]:
+			if any(items[item["item_code"]].stock_uom != item["uom"] for item in entry["items"]):
+				frappe.throw("An Item stock UOM changed after preview")
+			label = entry["items"][0]["item_code"] if len(entry["items"]) == 1 else "Same Rate " + entry["rate"]
+			if len(entry["items"]) > 1:
+				label += " " + entry["uom"]
+			doc = frappe.get_doc({
+				"doctype": "Pricing Rule", "title": "PSA Rate - {0} - {1} - Tier {2}".format(label, plan["start"], entry["tier"]),
+				"apply_on": "Item Code", "price_or_product_discount": "Price",
+				"selling": 1, "company": plan["company"], "currency": plan["currency"],
+				"rate_or_discount": "Rate", "rate": entry["rate"],
+				"min_qty": entry["minimum"], "max_qty": entry["maximum"],
+				"valid_from": plan["start"], "valid_upto": plan["end"], "priority": str(plan["priority"]),
+				"items": entry["items"]
+			})
+			if doc.meta.has_field("pricing_prepared_report"):
+				doc.pricing_prepared_report = report.name
+			doc.insert()
+		frappe.db.commit()
+		cache.set_value(status_key, {"state": "Completed", "created": len(plan["entries"])}, expires_in_sec=86400)
+	except Exception:
+		frappe.db.rollback()
+		cache.set_value(status_key, {"state": "Failed"}, expires_in_sec=86400)
+		raise
 
 
 def _get_prepared_pricing_report(prepared_report_name):
@@ -992,12 +1157,15 @@ def preview_item_price_update(prepared_report_name=None, item_codes=None):
 		if item_code and item_code not in seen:
 			seen.add(item_code)
 			unique_requested.append(item_code)
-	base_item_codes = _normalize_update_item_codes(raw_item_codes)
+	upload = prepared_report.filters.get("uploaded_item_codes")
+	base_item_codes = _normalize_update_item_codes(raw_item_codes, None if upload else ITEM_PRICE_UPDATE_LIMIT)
+	if upload:
+		_validate_uploaded_update_scope(upload, base_item_codes)
 	if not base_item_codes:
 		frappe.throw("There are no report Items available for Item Price update")
 
 	prepared_rows = _get_prepared_pricing_rows(prepared_report_name)
-	normalized_item_codes = _expand_item_price_update_scope(
+	normalized_item_codes = base_item_codes if upload else _expand_item_price_update_scope(
 		prepared_rows, base_item_codes
 	)
 	rows_by_item = {
@@ -1221,7 +1389,77 @@ def execute_item_price_update(preview_token=None, selected_rows=None):
 	entries = _filter_item_price_preview_entries(entries, selected_rows)
 
 	prepared_report = _get_prepared_pricing_report(payload.get("prepared_report"))
-	prepared_rows = _get_prepared_pricing_rows(prepared_report.name)
+	upload = prepared_report.filters.get("uploaded_item_codes")
+	if upload:
+		_validate_uploaded_update_scope(upload, [entry["item_code"] for entry in entries])
+		with cache.lock(cache.make_key(cache_key + ":submit"), timeout=30, blocking_timeout=2):
+			status_key = cache_key + ":status"
+			if not cache.get_value(status_key):
+				cache.set_value(status_key, {"state": "Queued"}, expires_in_sec=86400)
+				try:
+					frappe.enqueue(_run_uploaded_price_update, queue="long", timeout=1800,
+						prepared_report_name=prepared_report.name, entries=entries, status_key=status_key)
+				except Exception:
+					cache.delete_value(status_key)
+					raise
+		return {"queued": True}
+	result = _apply_item_price_entries(prepared_report, entries)
+	cache.delete_value(cache_key)
+	return result
+
+
+def _validate_uploaded_update_scope(upload, codes):
+	if set(codes).difference(_uploaded_item_codes(upload)):
+		frappe.throw("Update contains Items outside the saved Excel selection")
+
+
+@frappe.whitelist()
+def get_uploaded_price_update_status(preview_token):
+	key = _item_price_preview_cache_key(frappe.session.user, str(preview_token))
+	return frappe.cache().get_value(key + ":status") or {"state": "Unavailable"}
+
+
+def _run_uploaded_price_update(prepared_report_name, entries, status_key):
+	cache = frappe.cache()
+	result = {"state": "Running", "created": 0, "updated": 0, "unchanged": 0, "failed": []}
+	cache.set_value(status_key, result, expires_in_sec=86400)
+	try:
+		report = _get_prepared_pricing_report(prepared_report_name)
+		_validate_uploaded_update_scope(report.filters.get("uploaded_item_codes"),
+			[entry["item_code"] for entry in entries])
+		rows = _get_prepared_pricing_rows(report.name)
+		def apply_batch(batch):
+			try:
+				counts = _apply_item_price_entries(report, batch, rows)
+				frappe.db.commit()
+			except (frappe.ValidationError, frappe.PermissionError):
+				frappe.db.rollback()
+				if len(batch) == 1:
+					result["failed"].append({"item_code": batch[0]["item_code"],
+						"price_list": batch[0]["price_list"]})
+				else:
+					midpoint = len(batch) // 2
+					apply_batch(batch[:midpoint])
+					apply_batch(batch[midpoint:])
+				return
+			for field in ("created", "updated", "unchanged"):
+				result[field] += counts[field]
+
+		for offset in range(0, len(entries), 50):
+			apply_batch(entries[offset:offset + 50])
+			cache.set_value(status_key, result, expires_in_sec=86400)
+		result["state"] = "Completed"
+	except Exception:
+		frappe.db.rollback()
+		result["state"] = "Failed"
+		raise
+	finally:
+		cache.set_value(status_key, result, expires_in_sec=86400)
+
+
+def _apply_item_price_entries(prepared_report, entries, prepared_rows=None):
+	if prepared_rows is None:
+		prepared_rows = _get_prepared_pricing_rows(prepared_report.name)
 	rows_by_item = {
 		row.get("item_code"): row for row in prepared_rows if row.get("item_code")
 	}
@@ -1231,6 +1469,10 @@ def execute_item_price_update(preview_token=None, selected_rows=None):
 	if not item_codes or len(entries) > len(item_codes) * 2:
 		frappe.throw("The Item Price update preview exceeds the allowed limit")
 	items = _get_update_items(item_codes)
+	if prepared_report.filters.get("uploaded_item_codes"):
+		_validate_uploaded_update_scope(prepared_report.filters["uploaded_item_codes"], item_codes)
+		if any(entry.get("group_key") for entry in entries):
+			frappe.throw("Excel updates require individual Item Prices")
 	validate_live_pricing_group_entries(entries, rows_by_item, items)
 	price_lists = _get_update_price_lists(prepared_report.filters)
 	price_lists_by_name = {price_list.name: price_list for price_list in price_lists}
@@ -1344,7 +1586,6 @@ def execute_item_price_update(preview_token=None, selected_rows=None):
 	notification_note = create_pricing_update_note(
 		"item_price", prepared_report.name, notification_changes
 	) if notification_changes else None
-	cache.delete_value(cache_key)
 	return {
 		"prepared_report": prepared_report.name,
 		"created": created,
@@ -2274,8 +2515,77 @@ def get_purchase_receipt_pricing_eligibility(purchase_receipt=None, company=None
 	}
 
 
+def _uploaded_item_codes(value):
+	try:
+		codes = json.loads(value)
+	except (TypeError, ValueError):
+		frappe.throw("Invalid uploaded Item Code list")
+	if (not isinstance(codes, list) or not codes or len(codes) > 500
+			or any(not isinstance(code, str) or not code.strip() or len(code) > 140 for code in codes)):
+		frappe.throw("The upload must contain between 1 and 500 valid Item Codes")
+	return codes
+
+
+@frappe.whitelist()
+def read_pricing_item_workbook(content=None):
+	return read_item_workbook(content, {"disabled": 0, "is_stock_item": 1})
+
+
+def read_item_workbook(content, item_filters):
+	from openpyxl import load_workbook
+
+	if not content or len(content) > 1400000:
+		frappe.throw("Choose an Excel workbook under 1 MB")
+	try:
+		file_data = BytesIO(b64decode(content, validate=True))
+		with ZipFile(file_data) as archive:
+			if sum(entry.file_size for entry in archive.infolist()) > 10000000:
+				raise ValueError("Workbook is too large")
+		file_data.seek(0)
+		workbook = load_workbook(file_data, read_only=True, data_only=True, keep_links=False)
+		try:
+			sheet = workbook.worksheets[0]
+			if (sheet.max_row or 0) > 10000 or (sheet.max_column or 0) > 100:
+				raise ValueError("Workbook dimensions are too large")
+			rows = (tuple(cell.value for cell in row) for row in sheet.iter_rows())
+			for _ in range(10):
+				headers = [str(cell or "").strip().lower() for cell in next(rows, ())]
+				if "item code" in headers:
+					column = headers.index("item code")
+					break
+			else:
+				raise ValueError("Item Code header not found")
+			codes = {}
+			for row in rows:
+				value = row[column] if column < len(row) else None
+				code = str(value).strip() if value is not None else ""
+				if code:
+					codes[code] = None
+				if len(codes) > 500:
+					break
+		finally:
+			workbook.close()
+	except Exception:
+		frappe.throw("Could not read the Excel workbook. Put an Item Code header within the first 10 rows of the first sheet.")
+	item_codes = _uploaded_item_codes(json.dumps(list(codes)))
+	matches = frappe.get_list(
+		"Item", filters=dict(item_filters, name=("in", item_codes)),
+		fields=["name"], limit_page_length=0
+	)
+	matched = set(row.get("name") for row in matches)
+	return {"item_codes": [code for code in item_codes if code in matched],
+		"skipped": [code for code in item_codes if code not in matched]}
+
+
 def get_items(filters):
 	item_filters = {"disabled": 0, "is_stock_item": 1}
+	if filters.get("uploaded_item_codes"):
+		item_filters["name"] = ("in", _uploaded_item_codes(filters["uploaded_item_codes"]))
+		return frappe.get_list(
+			"Item", filters=item_filters,
+			fields=["name as item_code", "item_name", "item_group", "brand", "stock_uom"],
+			order_by="name asc", limit_page_length=0
+		)
 	has_pricing_group = validate_pricing_group_setup(filters)
 	if filters.get("purchase_receipt"):
 		item_scope = get_purchase_receipt_item_scope(filters, allow_empty=True)
@@ -2615,6 +2925,8 @@ def execute(filters=None):
 	filters = validate_and_normalize_filters(filters)
 	validate_master_filters(filters)
 	items = get_items(filters)
+	if filters.get("uploaded_item_codes") and not items:
+		return get_columns(filters), [], "No uploaded Item Codes are available for pricing analysis.", None
 	if filters.get("purchase_receipt") and not items:
 		return (
 			get_columns(filters), [],
@@ -2635,7 +2947,7 @@ def execute(filters=None):
 	for item in items:
 		item_code = item.get("item_code")
 		sales = sales_data.get(item_code)
-		if filters["exclude_items_without_sales"] and not sales:
+		if filters["exclude_items_without_sales"] and not sales and not filters.get("uploaded_item_codes"):
 			continue
 		stock = stock_data.get(item_code, {})
 		purchase = purchase_data.get(item_code, {})

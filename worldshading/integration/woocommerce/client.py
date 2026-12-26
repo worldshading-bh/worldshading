@@ -14,6 +14,10 @@ class APIError(Exception):
     pass
 
 
+class OrderWindowTooLarge(APIError):
+    pass
+
+
 def oauth_params(method, url, params, key, secret, timestamp=None, nonce=None):
     values = dict(params or {})
     values.update(oauth_consumer_key=key, oauth_signature_method='HMAC-SHA256',
@@ -111,11 +115,18 @@ def stable_order_window(client, params):
             batch=client.get('orders',query)
             if not isinstance(batch,list): raise APIError('Woo order page is not a list')
             for row in batch:
-                signature.append((row['id'],row.get('date_modified_gmt')))
-                collected[row['id']]=row
+                if isinstance(row,dict) and isinstance(row.get('id'),(int,str)):
+                    key = (row['id'], row.get('date_modified_gmt'))
+                    signature.append(key)
+                    collected[row['id']]=row
+                else:
+                    # Preserve invalid rows for the importer's per-order handling.
+                    key = ('invalid', repr(row))
+                    signature.append(key)
+                    collected[key]=row
             if len(batch)<50:break
         else:
-            raise APIError('Order pagination limit reached; cursor was not advanced')
+            raise OrderWindowTooLarge('Order pagination limit reached; cursor was not advanced')
         if signature==previous:
             return list(collected.values())
         previous=signature

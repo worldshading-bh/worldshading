@@ -9,6 +9,8 @@ from frappe.utils import flt
 
 RULE_FIELDS = [
 	"name",
+	"title",
+	"currency",
 	"price_or_product_discount",
 	"rate_or_discount",
 	"rate",
@@ -54,6 +56,10 @@ def set_discount_calculation_details(doc, method=None):
 
 	for item in items:
 		rule_names = item_rule_names.get(id(item), [])
+		campaign_applied = not doc.get("ignore_pricing_rule") and any(
+			is_applied_campaign_rule(item, rules_by_name.get(name), doc.get("currency"))
+			for name in rule_names
+		)
 		special_discount = _percentage_reduction(
 			item.get("regular_price_list_rate"),
 			item.get("price_list_rate")
@@ -62,6 +68,11 @@ def set_discount_calculation_details(doc, method=None):
 			continue
 
 		pricing_rule_discount = _get_pricing_rule_discount(item, rule_names)
+		if campaign_applied:
+			pricing_rule_discount = _percentage_reduction(
+				item.get("regular_price_list_rate"), item.get("rate")
+			)
+			special_discount = 0
 		explanation = _build_explanation(
 			doc,
 			item,
@@ -78,6 +89,21 @@ def set_discount_calculation_details(doc, method=None):
 			"pricing_rule_discount": pricing_rule_discount,
 			"explanation": explanation
 		})
+
+
+def is_applied_campaign_rule(item, rule, currency):
+	if not rule or rule.get("currency") != currency \
+			or not (rule.get("title") or "").startswith("PSA Rate - ") \
+			or rule.get("price_or_product_discount") != "Price" \
+			or rule.get("rate_or_discount") != "Rate":
+		return False
+
+	rate = flt(rule.get("rate"))
+	precision_method = getattr(item, "precision", None)
+	precision = precision_method("price_list_rate") if callable(precision_method) else None
+	return rate > 0 and flt(rate * (flt(item.get("conversion_factor")) or 1), precision) == flt(
+		item.get("price_list_rate"), precision
+	)
 
 
 def _parse_pricing_rules(value):

@@ -7,6 +7,8 @@ from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_UP
 from datetime import datetime
 from urllib.parse import urlsplit
 
+INVALID_WOO_ORDER = 'Woo returned invalid order data. Verify the order in Woo before retrying.'
+
 
 def number(value):
     try:
@@ -101,11 +103,21 @@ def match_order_lines(lines, mappings):
     return matched
 
 
-def affected_stock_items(payload, mappings):
+def stock_target_index(mappings):
+    index = {}
+    for mapping in mappings:
+        key = (int(mapping['product_id']),int(mapping.get('variation_id') or 0))
+        index.setdefault(key,set()).add(mapping['item_code'])
+    return index
+
+
+def affected_stock_items(payload, mappings, target_index=None):
     """Identify exposure by exact target, even if the SKU no longer matches."""
     if not isinstance(payload, dict) or not isinstance(payload.get('line_items'), list) or not payload['line_items']:
         raise ValueError('Cannot identify order product lines')
     items = set()
+    if target_index is None:
+        target_index = stock_target_index(mappings)
     for line in payload['line_items']:
         if not isinstance(line, dict):
             raise ValueError('Cannot identify order product line')
@@ -116,9 +128,7 @@ def affected_stock_items(payload, mappings):
                 raise ValueError('Invalid order product identity')
         except (ValueError, TypeError, OverflowError):
             raise ValueError('Cannot identify order product identity')
-        for mapping in mappings:
-            if int(mapping['product_id']) == int(product) and int(mapping.get('variation_id') or 0) == int(variation):
-                items.add(mapping['item_code'])
+        items.update(target_index.get((int(product),int(variation)),()))
     return items
 
 

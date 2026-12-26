@@ -1,11 +1,35 @@
 import types
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from adapter_support import adapter
 from test_item_links import Doc
 
 
 class SyncTests(unittest.TestCase):
+    def test_poll_busy_order_does_not_prevent_later_order_import(self):
+        with adapter('sync') as (sync, frappe, common, orders):
+            config=Doc(order_since='2026-10-01 00:00:00',poll_cursor=None)
+            first=dict(id=1,total='1',date_created_gmt='2026-10-29T10:00:00')
+            second=dict(first,id=2)
+            sync.stable_order_window=Mock(return_value=[first,second])
+            orders.import_order.side_effect=[common.LockBusy('Busy'),None]
+            with self.assertRaises(ValueError):
+                sync.poll_orders(config,Mock())
+            self.assertEqual([call[0][0]['id'] for call in orders.import_order.call_args_list],[1,2])
+            frappe.db.set_value.assert_not_called()
+
+    def test_poll_advances_after_malformed_order_is_recorded(self):
+        with adapter('sync') as (sync, frappe, common, orders):
+            config=Doc(order_since='2026-10-01 00:00:00',poll_cursor=None)
+            malformed=dict(id=1,total='bad',date_created_gmt='invalid')
+            valid=dict(id=2,total='1',date_created_gmt='2026-10-29T10:00:00')
+            sync.stable_order_window=Mock(return_value=[malformed,valid])
+            orders.quarantine_order.return_value=True
+            self.assertEqual(sync.poll_orders(config,Mock()),1)
+            orders.import_order.assert_called_once_with(valid)
+            orders.quarantine_order.assert_called_once_with(malformed)
+            self.assertEqual(frappe.db.set_value.call_args[0][2],'poll_cursor')
+
     def setUp(self):
         self.context = adapter('sync')
         self.sync, self.frappe, self.common, self.orders = self.context.__enter__()
@@ -21,6 +45,27 @@ class SyncTests(unittest.TestCase):
         self.sync.stock_warehouses = Mock(return_value=['Warehouse'])
         self.sync.check_price_configuration = Mock()
         self.frappe.get_all.side_effect=lambda dt,**kwargs:[Doc(name=name,requested_version=0) for name in kwargs['filters']['name'][1]] if dt=='WS WooCommerce Sync State' else []
+
+    def test_draft_item_never_reaches_woo_and_can_publish_after_approval(self):
+        mapping = dict(name='one', item_code='A', product_id=10, variation_id=0,
+                       sku='A', sale_uom='Each', sync_stock=1, sync_price=0)
+        item = Doc(name='A', workflow_state='Draft', stock_uom='Each', uoms=[],
+                   disabled=0, has_variants=0, is_sales_item=1, is_stock_item=0)
+        self.frappe.get_doc.return_value = item
+        client = Mock()
+        client.get.side_effect = [
+            dict(type='simple', sku='A', stock_status='outofstock'),
+            dict(type='simple', sku='A', stock_status='instock', manage_stock=False, backorders='no'),
+        ]
+        from frappe.model import workflow
+        with patch.object(workflow, 'get_workflow_name', return_value='Item'):
+            for pending in (mapping, dict(mapping, sync_stock=0, sync_price=1)):
+                outcome = self.sync.sync_product(pending, self.config, client)
+                self.assertEqual(outcome['status'], 'Awaiting Item Approval')
+            client.get.assert_not_called()
+            client.put.assert_not_called()
+            item['workflow_state'] = 'Enabled'
+            self.assertEqual(self.sync.sync_product(mapping, self.config, client)['status'], 'Updated')
 
     def test_manual_sync_acknowledges_only_captured_revision(self):
         mapping=dict(name='one',item_code='A',product_id=10,variation_id=0,sku='A',sync_stock=1,sync_price=0)

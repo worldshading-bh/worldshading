@@ -2,6 +2,23 @@ frappe.ui.form.on("Fixed Expense", {
 	refresh: function (frm) {
 		set_expense_identity_fields(frm);
 		set_expense_workflow_fields(frm);
+		if (!frm.is_new() && frm.doc.workflow_state === "Approved"
+			&& frappe.user_roles.includes("Accounts Manager")) {
+			frm.add_custom_button(__("Edit Payment Account"), function () {
+				frappe.prompt([{
+					fieldname: "payment_account", fieldtype: "Link", label: __("Payment Account"),
+					options: "Account", default: frm.doc.payment_account, reqd: 1,
+					get_query: frm.fields_dict.payment_account.get_query
+				}], function (values) {
+					frappe.call({
+						method: "worldshading.api.fixed_expense_workflow.update_approved_payment_account",
+						args: {name: frm.doc.name, payment_account: values.payment_account, modified: frm.doc.modified},
+						freeze: true,
+						callback: function () { frm.reload_doc(); }
+					});
+				}, __("Edit Payment Account"), __("Save"));
+			});
+		}
 		frm._expense_currency = frm.doc.currency;
 		const paymentDocument = frm.doc.payment_document || "GL Payment";
 		const createLabel = paymentDocument === "Journal Entry" ? __("Create Journal Entry") : __("Create GL Payment");

@@ -28,8 +28,19 @@ WARNING_LABELS = {
 }
 
 
+@frappe.whitelist()
+def read_sales_item_workbook(content=None):
+	from worldshading.worldshading.report.pricing_strategy_analysis.pricing_strategy_analysis import read_item_workbook
+
+	return read_item_workbook(content, {})
+
+
 def execute(filters=None):
 	filters = prepare_filters(filters or {})
+	if filters.get("uploaded_item_codes"):
+		from worldshading.worldshading.report.pricing_strategy_analysis.pricing_strategy_analysis import _uploaded_item_codes
+
+		filters["_item_codes"] = tuple(_uploaded_item_codes(filters["uploaded_item_codes"]))
 	contributions = get_transaction_contributions(filters)
 	tax_context = get_tax_context(contributions)
 	apply_tax_values(contributions, tax_context)

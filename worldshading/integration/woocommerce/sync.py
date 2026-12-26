@@ -5,9 +5,9 @@ from urllib.parse import urlsplit
 import frappe
 from frappe.utils import now_datetime, today, get_datetime
 from . import domain as d
-from .client import from_settings, stable_order_window,check_price_configuration
-from .common import SETTINGS, MAP, ORDER, settings, mappings, log, lock,start_operation
-from .item_links import get_mapping, normalize
+from .client import from_settings, stable_order_window, check_price_configuration, OrderWindowTooLarge
+from .common import SETTINGS, MAP, ORDER, settings, mappings, log, lock, start_operation, LockBusy
+from .item_links import AwaitingItemApproval, get_mapping, item_workflow_state_field, normalize
 from .stock_holds import stock_holds, stock_orders
 from .inventory import stock_warehouses
 
@@ -24,6 +24,9 @@ def draft_hold(item_code, warehouses):
 
 def product_payload(mapping, config, snapshot=None):
     item=snapshot.item(mapping['item_code']) if snapshot is not None else frappe.get_doc('Item',mapping['item_code'])
+    workflow_field = snapshot.workflow_state_field if snapshot is not None else item_workflow_state_field()
+    if workflow_field and item.get(workflow_field) != 'Enabled':
+        raise AwaitingItemApproval('WooCommerce publishing requires the Item to be in the Enabled workflow state')
     mapping=normalize(item,mapping)
     if item.disabled or item.has_variants or not item.is_sales_item:
         raise ValueError('Mapped Item must be active and sellable')
@@ -72,9 +75,16 @@ def sync_product(mapping, config=None, client=None, holds=None, context=None):
             endpoint=product_endpoint(mapping)
             before=client.get(endpoint)
             validate_product_identity(mapping,before)
-            changed=bool(changed_fields(before,payload))
+            if effective.get('sync_stock'):
+                # Check recent ERP changes and webhook holds after the remote read.
+                blocked=stock_orders(mapping['item_code'], stock_holds() if holds is None else holds)
+                if blocked and not mapping.get('sync_price'):
+                    frappe.db.commit()
+                    return dict(item_code=mapping['item_code'],status='Stock Held',payload={},stock_blocked=len(blocked),stock_orders=blocked)
+                payload=product_payload(dict(mapping,sync_stock=0) if blocked else mapping,config)
+            changed=changed_fields(before,payload)
             if changed:
-                client.put(endpoint,payload)
+                client.put(endpoint,{key:payload[key] for key in changed})
             after=client.get(endpoint) if changed else before
             for key,value in payload.items():
                 actual=after.get(key)
@@ -87,6 +97,8 @@ def sync_product(mapping, config=None, client=None, holds=None, context=None):
             frappe.db.commit()
             return dict(item_code=mapping['item_code'],status='Updated' if changed else 'Unchanged',payload=payload,
                         stock_blocked=len(blocked),stock_orders=blocked)
+        except AwaitingItemApproval as exc:
+            return dict(item_code=mapping['item_code'],status='Awaiting Item Approval',message=str(exc),payload={})
         except Exception as exc:
             log('Product sync',mapping['item_code'],'Failed',str(exc),item_link=mapping['name']);frappe.db.commit()
             return dict(item_code=mapping['item_code'],status='Failed',error=str(exc),stock_blocked=len(blocked),stock_orders=blocked)
@@ -138,19 +150,50 @@ def preview_product(mapping, config=None, client=None):
 
 
 def poll_orders(config=None,client=None):
-    from .orders import import_order
+    from .orders import import_order, quarantine_order
     config=config or settings();client=client or from_settings(config)
     start=max(get_datetime(config.order_since),get_datetime(config.poll_cursor or config.order_since)-timedelta(minutes=2))
     end=datetime.utcnow()-timedelta(seconds=5)
     if start>=end: return 0
+    latest = end
+    while True:
+        try:
+            batch=stable_order_window(client,dict(modified_after=start.strftime('%Y-%m-%dT%H:%M:%S'),
+                modified_before=end.strftime('%Y-%m-%dT%H:%M:%S'),dates_are_gmt='true'))
+            break
+        except OrderWindowTooLarge:
+            if end-start <= timedelta(minutes=5):
+                raise
+            end = start+(end-start)/2
     count=0
-    batch=stable_order_window(client,dict(modified_after=start.strftime('%Y-%m-%dT%H:%M:%S'),
-        modified_before=end.strftime('%Y-%m-%dT%H:%M:%S'),dates_are_gmt='true'))
+    deferred=0
     for order in batch:
-        if not d.order_in_window(order,config.order_since): continue
-        import_order(order);count+=1
+        try:
+            d.validate_source_order(order)
+            if not d.order_in_window(order,config.order_since):
+                continue
+        except (ValueError,TypeError):
+            try:
+                if not quarantine_order(order):
+                    deferred += 1
+            except LockBusy:
+                deferred += 1
+            continue
+        try:
+            import_order(order)
+        except LockBusy:
+            deferred += 1
+        except Exception:
+            frappe.db.rollback()
+            deferred += 1
+        else:
+            count += 1
+    if deferred:
+        raise ValueError('%s Woo orders could not be validated or were locked; cursor retained for retry' % deferred)
     frappe.db.set_value(SETTINGS,SETTINGS,'poll_cursor',end,update_modified=False)
     frappe.db.commit()
+    if end < latest:
+        raise ValueError('Woo order backlog partly reconciled; publishing waits for the remaining backlog')
     return count
 
 
@@ -208,7 +251,7 @@ def _run_cycle(mapping_name=None, export_products=True, changes_only=False, pend
                     outcome=sync_product(mapping,config,client,context=context)
                     if outcome['status'] in ('Updated','Unchanged'):
                         store.ack(mapping['name'],version,payload_hash(mapping,outcome.get('payload',{})),now_datetime())
-                    elif outcome['status']=='Stock Held':store.hold(mapping['name'],version)
+                    elif outcome['status'] in ('Stock Held','Awaiting Item Approval'):store.hold(mapping['name'],version)
                     else:store.fail(mapping['name'],version,outcome.get('error') or 'Product sync failed',now_datetime())
                     result['products'].append(outcome)
             result['stock_blocked']=sum(bool(p.get('stock_blocked')) for p in result['products'])
@@ -216,12 +259,15 @@ def _run_cycle(mapping_name=None, export_products=True, changes_only=False, pend
                 result['orders'],result['retries'],sum(p['status']=='Updated' for p in result['products']),
                 sum(p['status']=='Unchanged' for p in result['products']),sum(p['status']=='Failed' for p in result['products']),blocked)
             if result.get('stock_blocked'):summary+=' Stock held for %s affected products; other exports continue.'%result['stock_blocked']
+            awaiting = sum(p['status']=='Awaiting Item Approval' for p in result['products'])
+            if awaiting:summary+=' Awaiting Item approval: %s.'%awaiting
             if changes_only:summary+=' Local checks: %s. No product request needed: %s. Retry deferred: %s. Batch deferred: %s.'%(
                 result['local_checked'],result['locally_unchanged'],result['retry_deferred'],result['batch_deferred'])
             frappe.db.set_value(SETTINGS,SETTINGS,dict(last_run=now_datetime(),last_result=summary),update_modified=False)
             frappe.db.commit()
             return result
         except Exception as exc:
+            frappe.db.rollback()
             log('Reconcile','cycle','Failed',str(exc))
             frappe.db.set_value(SETTINGS,SETTINGS,dict(last_run=now_datetime(),last_result='Failed: '+str(exc)[:1000]),update_modified=False)
             frappe.db.commit()

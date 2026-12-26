@@ -23,6 +23,47 @@ class ServiceVisit(Document):
         auto_flag_direct_quotation(self)
 
 
+@frappe.whitelist(methods=["POST"])
+def send_reschedule_whatsapp(docname, date, time):
+    if not frappe.get_list("Service Visit", filters={"name": docname}, fields=["name"]):
+        frappe.throw(frappe._("You do not have access to this Service Visit."), frappe.PermissionError)
+
+    visit = frappe.get_doc("Service Visit", docname)
+    visit.check_permission("write")
+
+    if visit.docstatus != 1 or visit.workflow_state not in (
+        "Scheduled", "Pending Confirmation", "Ready To Visit"
+    ):
+        frappe.throw(frappe._("This Service Visit is not ready for a reschedule message."))
+
+    if not visit.date or not visit.time or str(visit.date) != date or visit.time != time:
+        frappe.throw(frappe._("Reload the Service Visit and confirm its saved date and time."))
+
+    if not frappe.get_single("WhatsApp Settings").enabled:
+        frappe.throw(frappe._("WhatsApp is disabled."))
+
+    notification = frappe.get_doc("WhatsApp Notification", "Service Visit Reschedule")
+    if not notification.enable or notification.reference_doctype != visit.doctype or not notification.meta_template:
+        frappe.throw(frappe._("The Service Visit Reschedule WhatsApp notification is unavailable."))
+    if not notification.mobile_field or not visit.get(notification.mobile_field):
+        frappe.throw(frappe._("Set the customer's WhatsApp number before sending."))
+
+    frappe.enqueue(
+        method="worldshading.api.whatsapp._send_whatsapp_from_notification_logic",
+        queue="default",
+        notification_name=notification.name,
+        docname=visit.name,
+        doctype=visit.doctype,
+        expected_schedule={
+            "date": date,
+            "time": time,
+            "docstatus": visit.docstatus,
+            "workflow_state": visit.workflow_state
+        }
+    )
+    return "Queued"
+
+
 def get_service_visit_visitor(source):
 	for row in source.get("assigned_users") or []:
 		if not row.user:

@@ -2,14 +2,18 @@
 from collections import defaultdict
 import frappe
 from .inventory import stock_warehouses
+from .item_links import item_workflow_state_field
 
 
 class Snapshot:
     def __init__(self,mappings,config):
         self._items={};self._bins=defaultdict(list);self._prices=defaultdict(list);self._drafts={}
+        self.workflow_state_field = item_workflow_state_field()
         codes=sorted(set(row['item_code'] for row in mappings))
         if not codes:return
         fields=['name','stock_uom','is_stock_item','is_sales_item','disabled','has_variants']
+        if self.workflow_state_field and self.workflow_state_field not in fields:
+            fields.append(self.workflow_state_field)
         for row in frappe.get_all('Item',filters={'name':['in',codes]},fields=fields):
             row.uoms=[];self._items[row.name]=row
         for row in frappe.get_all('UOM Conversion Detail',filters={'parent':['in',codes],'parenttype':'Item'},fields=['parent','uom','conversion_factor']):

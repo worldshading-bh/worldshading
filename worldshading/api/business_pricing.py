@@ -6,6 +6,8 @@ from erpnext.setup.utils import get_exchange_rate
 from erpnext.stock.get_item_details import get_price_list_rate_for
 from frappe.utils import cint, flt, nowdate
 
+from worldshading.api.quotation_discount_details import _parse_pricing_rules, is_applied_campaign_rule
+
 
 @frappe.whitelist()
 def get_secret_price_lists(customer=None):
@@ -139,88 +141,111 @@ def _validate_secret_price_permission(customer_doc):
 
 
 def set_regular_price_list_rates(doc, method=None):
-    """Snapshot the global regular selling rate for protected-price transactions."""
+    """Keep the original comparison rate for protected and campaign pricing."""
     price_list = doc.get("selling_price_list")
     is_protected_price_list = bool(
         price_list and _is_protected_price_list(price_list)
     )
     service_item_ids = normalize_quotation_service_item_pricing(doc)
-    if not is_protected_price_list:
-        for item in doc.get("items") or []:
-            if id(item) in service_item_ids:
-                continue
-            item.regular_price_list_rate = flt(
-                item.get("price_list_rate"),
-                item.precision("regular_price_list_rate")
-            )
-            item.applied_price_list = None
-        set_quotation_total_discount_percentages(doc, service_item_ids)
-        set_quotation_pricing_totals(doc, False, service_item_ids)
-        return
-
-    business_price_list_details = frappe.db.get_value(
-        "Price List",
-        price_list,
-        ["price_not_uom_dependent", "enabled", "selling"],
-        as_dict=True
-    )
-    if (
-        not business_price_list_details or
-        not business_price_list_details.enabled or
-        not business_price_list_details.selling
-    ):
-        frappe.throw(
-            "The protected Price List {0} must be enabled and marked as Selling".format(
-                frappe.bold(price_list)
-            )
+    campaign_item_ids = _get_campaign_item_ids(doc, service_item_ids)
+    keep_campaign_snapshot = cint(doc.get("ignore_pricing_rule"))
+    if is_protected_price_list:
+        business_price_list_details = frappe.db.get_value(
+            "Price List", price_list,
+            ["price_not_uom_dependent", "enabled", "selling"], as_dict=True
         )
-
-    regular_price_list = frappe.db.get_single_value(
-        "Selling Settings",
-        "selling_price_list"
-    )
-    if not regular_price_list:
-        frappe.throw("Configure the Default Price List in Selling Settings")
-    if _is_protected_price_list(regular_price_list):
-        frappe.throw(
-            "The Default Price List in Selling Settings cannot be restricted to verified customers"
-        )
-
-    price_list_details = frappe.db.get_value(
-        "Price List",
-        regular_price_list,
-        ["currency", "price_not_uom_dependent", "enabled", "selling"],
-        as_dict=True
-    )
-    if not price_list_details or not price_list_details.enabled or not price_list_details.selling:
-        frappe.throw(
-            "The regular Price List {0} must be enabled and marked as Selling".format(
-                frappe.bold(regular_price_list)
+        if not business_price_list_details or not business_price_list_details.enabled \
+                or not business_price_list_details.selling:
+            frappe.throw(
+                "The protected Price List {0} must be enabled and marked as Selling".format(
+                    frappe.bold(price_list)
+                )
             )
-        )
 
-    transaction_date = doc.get("transaction_date") or doc.get("posting_date") or nowdate()
-    company_currency = get_company_currency(doc.company)
-    price_list_conversion_rate = _get_price_list_conversion_rate(
-        price_list_details.currency,
-        company_currency,
-        transaction_date
+    regular_price_list = price_list_details = transaction_date = None
+    rate_multiplier = 1
+    if is_protected_price_list or (campaign_item_ids and not keep_campaign_snapshot):
+        regular_price_list = frappe.db.get_single_value("Selling Settings", "selling_price_list")
+        if not regular_price_list and is_protected_price_list:
+            frappe.throw("Configure the Default Price List in Selling Settings")
+        if regular_price_list and _is_protected_price_list(regular_price_list):
+            if is_protected_price_list:
+                frappe.throw(
+                    "The Default Price List in Selling Settings cannot be restricted to verified customers"
+                )
+            regular_price_list = None
+
+        if regular_price_list:
+            price_list_details = frappe.db.get_value(
+                "Price List", regular_price_list,
+                ["currency", "price_not_uom_dependent", "enabled", "selling"], as_dict=True
+            )
+        if price_list_details and price_list_details.enabled and price_list_details.selling:
+            transaction_date = doc.get("transaction_date") or doc.get("posting_date") or nowdate()
+            conversion_rate = _get_price_list_conversion_rate(
+                price_list_details.currency, get_company_currency(doc.company), transaction_date,
+                required=is_protected_price_list
+            )
+            if conversion_rate:
+                rate_multiplier = flt(conversion_rate) / (flt(doc.get("conversion_rate")) or 1)
+            else:
+                transaction_date = None
+        elif is_protected_price_list:
+            frappe.throw(
+                "The regular Price List {0} must be enabled and marked as Selling".format(
+                    frappe.bold(regular_price_list)
+                )
+            )
+
+    validate_business_price = is_protected_price_list and not _is_valid_linked_sales_invoice_return(
+        doc, price_list
     )
-    transaction_conversion_rate = flt(doc.get("conversion_rate")) or 1
-    validate_business_price = not _is_valid_linked_sales_invoice_return(
-        doc,
-        price_list
-    )
-    fallback_applied = False
+    rates_changed = False
+    campaign_regular_rates = {}
 
     for item in doc.get("items") or []:
         if id(item) in service_item_ids:
+            continue
+
+        campaign_applied = id(item) in campaign_item_ids
+        if not is_protected_price_list and not campaign_applied:
+            item.regular_price_list_rate = flt(
+                item.get("price_list_rate"), item.precision("regular_price_list_rate")
+            )
+            item.applied_price_list = None
             continue
 
         if not item.get("item_code"):
             item.regular_price_list_rate = 0
             if validate_business_price:
                 item.applied_price_list = None
+            continue
+
+        if campaign_applied:
+            if keep_campaign_snapshot:
+                continue
+            if item.get("pb_price_list") and (
+                flt(item.get("rate")) != flt(item.get("price_list_rate"))
+                or flt(item.get("discount_percentage")) or flt(item.get("discount_amount"))
+            ):
+                item.rate = item.price_list_rate
+                item.discount_percentage = 0
+                item.discount_amount = 0
+                rates_changed = True
+            regular_rate = 0
+            if transaction_date:
+                key = tuple(item.get(field) for field in (
+                    "item_code", "uom", "stock_uom", "conversion_factor", "qty"
+                ))
+                if key not in campaign_regular_rates:
+                    campaign_regular_rates[key] = _get_applicable_item_price(
+                        regular_price_list, price_list_details, item, transaction_date
+                    )[0]
+                regular_rate = flt(campaign_regular_rates[key])
+            item.regular_price_list_rate = flt(
+                max(0, regular_rate) * rate_multiplier, item.precision("regular_price_list_rate")
+            )
+            item.applied_price_list = None
             continue
 
         business_rate = None
@@ -246,12 +271,8 @@ def set_regular_price_list_rates(doc, method=None):
                 )
             continue
 
-        converted_rate = (
-            flt(regular_rate) * flt(price_list_conversion_rate) /
-            transaction_conversion_rate
-        )
         item.regular_price_list_rate = flt(
-            converted_rate,
+            flt(regular_rate) * rate_multiplier,
             item.precision("regular_price_list_rate")
         )
 
@@ -259,15 +280,47 @@ def set_regular_price_list_rates(doc, method=None):
             item.price_list_rate = item.regular_price_list_rate
             item.rate = item.regular_price_list_rate
             item.applied_price_list = regular_price_list
-            fallback_applied = True
+            rates_changed = True
         elif validate_business_price:
             item.applied_price_list = price_list
 
-    if fallback_applied:
+    if rates_changed:
         doc.calculate_taxes_and_totals()
 
     set_quotation_total_discount_percentages(doc, service_item_ids)
-    set_quotation_pricing_totals(doc, True, service_item_ids)
+    set_quotation_pricing_totals(doc, is_protected_price_list, service_item_ids, campaign_item_ids)
+
+
+def _get_campaign_item_ids(doc, service_item_ids):
+    if cint(doc.get("is_return")):
+        return set()
+    ignore_pricing_rule = cint(doc.get("ignore_pricing_rule"))
+    source_field = {"Sales Order": "prevdoc_docname", "Sales Invoice": "so_detail"}.get(doc.get("doctype"))
+    if ignore_pricing_rule and not source_field:
+        return set()
+    rules_by_item = [
+        (item, _parse_pricing_rules(item.get("pricing_rules")))
+        for item in doc.get("items") or []
+        if id(item) not in service_item_ids and item.get("item_code") and item.get("pricing_rules")
+        and (not ignore_pricing_rule or item.get(source_field))
+    ]
+    rule_names = {name for item, names in rules_by_item for name in names}
+    if not rule_names:
+        return set()
+    rules = {
+        row.name: row for row in frappe.get_all(
+            "Pricing Rule",
+            filters={
+                "name": ["in", sorted(rule_names)], "title": ["like", "PSA Rate - %"],
+                "selling": 1, "price_or_product_discount": "Price", "rate_or_discount": "Rate"
+            },
+            fields=["name", "title", "currency", "rate", "rate_or_discount", "price_or_product_discount"]
+        )
+    }
+    return {
+        id(item) for item, names in rules_by_item
+        if any(is_applied_campaign_rule(item, rules.get(name), doc.get("currency")) for name in names)
+    }
 
 
 def normalize_quotation_service_item_pricing(doc):
@@ -368,7 +421,8 @@ def set_quotation_total_discount_percentages(doc, service_item_ids=None):
 def set_quotation_pricing_totals(
     doc,
     is_protected_price_list,
-    service_item_ids=None
+    service_item_ids=None,
+    campaign_item_ids=None
 ):
     """Set sales transaction comparison subtotal and total item discount."""
     if doc.get("doctype") not in ("Quotation", "Sales Order"):
@@ -380,6 +434,7 @@ def set_quotation_pricing_totals(
     special_price_savings = 0
     transaction_price_list = doc.get("selling_price_list")
     service_item_ids = service_item_ids or set()
+    campaign_item_ids = campaign_item_ids or set()
 
     for item in doc.get("items") or []:
         if id(item) in service_item_ids:
@@ -397,7 +452,9 @@ def set_quotation_pricing_totals(
 
         price_list_subtotal += row_price_list_total
 
-        if (
+        if id(item) in campaign_item_ids and regular_price_list_rate > 0:
+            row_regular_total = qty * max(regular_price_list_rate, flt(item.get("rate")))
+        elif (
             is_protected_price_list and
             item.get("applied_price_list") == transaction_price_list and
             regular_price_list_rate > 0
@@ -487,7 +544,7 @@ def _get_applicable_item_price(price_list, price_list_details, item, transaction
     return rate, stock_uom
 
 
-def _get_price_list_conversion_rate(price_list_currency, company_currency, transaction_date):
+def _get_price_list_conversion_rate(price_list_currency, company_currency, transaction_date, required=True):
     if price_list_currency == company_currency:
         return 1
 
@@ -497,7 +554,7 @@ def _get_price_list_conversion_rate(price_list_currency, company_currency, trans
         transaction_date,
         "for_selling"
     )
-    if not conversion_rate:
+    if not conversion_rate and required:
         frappe.throw(
             "Unable to determine the exchange rate from {0} to {1}".format(
                 price_list_currency, company_currency

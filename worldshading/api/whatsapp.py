@@ -482,7 +482,8 @@ def _send_whatsapp_from_notification_logic(
     docname,
     doctype,
     manual_mobile_no=None,
-    allow_disabled_notification=False
+    allow_disabled_notification=False,
+    expected_schedule=None
 ):
     log = None
 
@@ -549,6 +550,15 @@ def _send_whatsapp_from_notification_logic(
             "status": "Queued",
             "sent_on": frappe.utils.now()
         }).insert(ignore_permissions=True)
+
+        if expected_schedule and any(
+            str(doc.get(field)) != str(value) for field, value in expected_schedule.items()
+        ):
+            log.db_set({
+                "status": "Failed",
+                "error": "Service Visit schedule or workflow state changed after confirmation"
+            })
+            return
 
         #Generate PDF
         media_id = None

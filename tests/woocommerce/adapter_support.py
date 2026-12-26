@@ -49,6 +49,11 @@ def adapter(module_name):
     utils.get_datetime = get_datetime
     utils.add_to_date = Mock()
     utils.add_days = Mock()
+    workflow = types.ModuleType('frappe.model.workflow')
+    workflow.get_workflow_name = lambda doctype: None
+    workflow.get_workflow_state_field = lambda name: 'workflow_state'
+    model = types.ModuleType('frappe.model')
+    model.workflow = workflow
     common = types.ModuleType(PACKAGE + '.common')
     common.SETTINGS, common.MAP, common.ORDER, common.LOG = 'Settings', 'Map', 'Order', 'Log'
     common.settings = Mock()
@@ -66,10 +71,12 @@ def adapter(module_name):
     orders.retry_due = Mock(return_value=0)
     orders.store_payload = Mock()
     orders.import_order = Mock()
+    orders.quarantine_order = Mock(return_value=False)
     custom_fields=types.ModuleType('frappe.custom.doctype.custom_field.custom_field')
     custom_fields.create_custom_fields=Mock()
     full_name = PACKAGE + '.' + module_name
-    with patch.dict(sys.modules, {'frappe': frappe, 'frappe.utils': utils,
+    with patch.dict(sys.modules, {'frappe': frappe, 'frappe.utils': utils, 'frappe.model': model,
+                                 'frappe.model.workflow': workflow,
                                  'frappe.custom.doctype.custom_field.custom_field':custom_fields,
                                  PACKAGE + '.common': common, PACKAGE + '.orders': orders}):
         # Python 3.6 mock.patch resolves parent attributes before sys.modules.
