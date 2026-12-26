@@ -15,7 +15,8 @@ class AutomaticLinkPermissionTests(unittest.TestCase):
             user = 'integration@example.invalid'
             frappe.session = types.SimpleNamespace(user=user)
             frappe.get_roles = lambda: ['WooCommerce Auto Link']
-            frappe.db.get_single_value.return_value = user
+            settings = {'integration_user':user,'auto_enable_price_sync':0}
+            frappe.db.get_single_value.side_effect = lambda doctype,field: settings.get(field)
             frappe.db.get_value.return_value = None
             frappe.db.exists.return_value = False
             frappe.db.sql.return_value = [Doc(modified='2026-11-01 12:00:00')]
@@ -47,6 +48,10 @@ class AutomaticLinkPermissionTests(unittest.TestCase):
                 self.assertEqual(row.target_key, '10:0')
                 self.assertEqual(row.parent, 'SKU')
                 row.insert.assert_called_once()
+                settings['auto_enable_price_sync'] = 1
+                row.sync_price = 1
+                writer.check_automatic_permission(row, before=None)
+                settings['auto_enable_price_sync'] = 0
                 with self.assertRaises(PermissionError):
                     row.validate()
                 with self.assertRaises(PermissionError):

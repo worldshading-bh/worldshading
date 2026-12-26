@@ -141,12 +141,24 @@ def create_match(config,client,review,automatic=False):
         item=frappe.get_doc('Item',current['item_code'])
         # The scoped writer retains permission, timestamp and mapping validation.
         if str(item.modified)!=current['modified']:raise ValueError('Item changed; preview again')
-        row=item.append(TABLE,dict(product_id=pid,variation_id=vid,sku=sku,sale_uom=current['sale_uom'],enabled=1,sync_stock=1,sync_price=0,clear_sale_price=0))
+        values = dict(product_id=pid,variation_id=vid,sku=sku,sale_uom=current['sale_uom'],
+                      enabled=1,sync_stock=1,sync_price=0,clear_sale_price=0)
+        message = 'SKU matched; active stock-only link created'
+        if automatic and config.get('auto_enable_price_sync'):
+            from .sync import regular_price
+            try:
+                regular_price(item,normalize(item,values),config)
+            except ValueError as exc:
+                message += '; price sync left off: '+str(exc)
+            else:
+                values['sync_price'] = 1
+                message = 'SKU matched; active stock and price link created'
+        row=item.append(TABLE,values)
         persist(item,row,current['modified'],automatic=automatic)
         # A new active mapping is eligible for the normal stock worker. No remote writes here.
         from .changes import mark_items
         mark_items([item.name],'stock')
-        log('Item linking',item.name,'Success','SKU matched; active stock-only link created',dict(product_id=pid,variation_id=vid))
+        log('Item linking',item.name,'Success',message,dict(product_id=pid,variation_id=vid))
         frappe.db.commit()
         return dict(status='Linked',item_code=item.name,sale_uom=current['sale_uom'])
 

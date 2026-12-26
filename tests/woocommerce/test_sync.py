@@ -6,6 +6,18 @@ from test_item_links import Doc
 
 
 class SyncTests(unittest.TestCase):
+    def test_missing_or_ambiguous_price_does_not_block_stock(self):
+        mapping = dict(name='link', item_code='A', product_id=10, sku='SKU',
+                       sale_uom='Each', sync_stock=1, sync_price=1, clear_sale_price=1)
+        self.frappe.get_doc.return_value = Doc(name='A', stock_uom='Each', uoms=[],
+                                             is_sales_item=1, is_stock_item=0)
+        self.config.price_list = 'Online'
+        price = Doc(currency='BHD', uom='Each', price_list_rate=12)
+        for prices in ([], [price,price]):
+            self.frappe.get_all.return_value = prices
+            payload = self.sync.product_payload(mapping, self.config)
+            self.assertEqual(payload,dict(manage_stock=False,stock_status='instock',backorders='no'))
+
     def test_poll_busy_order_does_not_prevent_later_order_import(self):
         with adapter('sync') as (sync, frappe, common, orders):
             config=Doc(order_since='2026-10-01 00:00:00',poll_cursor=None)

@@ -80,6 +80,19 @@ class BulkLinkTests(unittest.TestCase):
         self.assertEqual((saved.enabled,saved.sync_stock,saved.sync_price),(1,1,0))
         self.m.persist.assert_called_once()
 
+    def test_auto_price_opt_in_enables_only_links_with_a_valid_price(self):
+        self.config.update(auto_enable_price_sync=1, price_list='Online', currency='BHD')
+        row = self.m.preview()['rows'][0]
+        self.f.get_all.return_value = [Doc(currency='BHD', uom='Each', price_list_rate=12)]
+        self.assertEqual(self.m.create_match(self.config,self.client,row,automatic=True)['status'],'Linked')
+        self.assertEqual(self.item.ws_woocommerce_links[-1].sync_price,1)
+        self.f.get_all.return_value = []
+        self.assertEqual(self.m.create_match(self.config,self.client,row,automatic=True)['status'],'Linked')
+        self.assertEqual(self.item.ws_woocommerce_links[-1].sync_price,0)
+        self.f.get_all.return_value = [Doc(currency='BHD', uom='Each', price_list_rate=12)]
+        self.assertEqual(self.m.create_match(self.config,self.client,row,automatic=False)['status'],'Linked')
+        self.assertEqual(self.item.ws_woocommerce_links[-1].sync_price,0)
+
     def test_apply_rejects_tampered_preview_and_stale_item(self):
         row=self.m.preview()['rows'][0]
         row['item_code']='OTHER'

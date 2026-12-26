@@ -12,14 +12,16 @@ def check_automatic_permission(row, before):
             or frappe.session.user != frappe.db.get_single_value(SETTINGS, 'integration_user')):
         frappe.throw('Automatic WooCommerce linking requires the configured integration user and WooCommerce Auto Link role',
                      frappe.PermissionError)
-    if before is not None or not row.get('enabled') or not row.get('sync_stock') or row.get('sync_price') or row.get('clear_sale_price'):
-        frappe.throw('Automatic WooCommerce linking can only create new stock-only links', frappe.PermissionError)
+    if before is not None or not row.get('enabled') or not row.get('sync_stock') or row.get('clear_sale_price'):
+        frappe.throw('Automatic WooCommerce linking can only create active stock links and cannot clear sale prices', frappe.PermissionError)
+    if row.get('sync_price') and str(frappe.db.get_single_value(SETTINGS,'auto_enable_price_sync')) != '1':
+        frappe.throw('Automatic price linking requires the Settings opt-in', frappe.PermissionError)
 
 
 def persist(item, row, expected_modified, before=None, automatic=False):
     """Caller owns target lock; SQL Item lock serializes sibling mapping edits.
 
-    The background job can create one stock-only row with Item Read. Manual
+    The background job can create one mapping row with Item Read. Manual
     linking still requires Item Write and the child controller's manager gate.
     A Version records only the changed mapping. Images, prices and other children
     are never passed through Item.validate or written back to the database.

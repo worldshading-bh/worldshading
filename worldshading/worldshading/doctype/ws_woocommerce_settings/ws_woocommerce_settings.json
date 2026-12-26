@@ -235,7 +235,14 @@
    "fieldtype": "Check",
    "label": "Automatically Link Matching SKUs",
    "default": "0",
-   "description": "Opt in after reviewing the bulk preview. Future exact SKU / Item Code matches create active stock-only links. Requires Automatic Sync and the recovery service. Price sync remains off."
+   "description": "Future exact SKU / Item Code matches create active stock links. Requires Automatic Sync and the recovery service."
+  },
+  {
+   "fieldname": "auto_enable_price_sync",
+   "fieldtype": "Check",
+   "label": "Auto-enable price sync for SKU matches",
+   "default": "0",
+   "description": "New automatic links sync the regular price when the configured ERP price list has one valid price for the selling unit. Existing links keep their settings."
   },
   {
    "fieldname": "sku_link_cursor",
@@ -350,6 +357,7 @@
   "webhook_url",
   "linking_section",
   "auto_link_skus",
+  "auto_enable_price_sync",
   "sku_link_cursor",
   "operations",
   "dashboard",

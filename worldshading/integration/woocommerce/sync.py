@@ -22,6 +22,19 @@ def draft_hold(item_code, warehouses):
     return rows[0][0] or 0
 
 
+def regular_price(item, mapping, config, snapshot=None):
+    prices = (snapshot.prices(item.name) if snapshot is not None else
+              frappe.get_all('Item Price',filters={'item_code':item.name,'price_list':config.price_list},fields=['*']))
+    date = today()
+    prices = [p for p in prices if p.currency==config.currency and not p.get('customer') and not p.get('supplier')
+              and not p.get('batch_no') and (not p.valid_from or str(p.valid_from)<=date)
+              and (not p.valid_upto or str(p.valid_upto)>=date)]
+    return d.choose_price(prices,mapping['sale_uom'],item.stock_uom,mapping['conversion_factor'])
+
+
+PRICE_SKIPPED = 'No unique valid ERP price for the mapped selling unit; Woo price unchanged'
+
+
 def product_payload(mapping, config, snapshot=None):
     item=snapshot.item(mapping['item_code']) if snapshot is not None else frappe.get_doc('Item',mapping['item_code'])
     workflow_field = snapshot.workflow_state_field if snapshot is not None else item_workflow_state_field()
@@ -32,12 +45,12 @@ def product_payload(mapping, config, snapshot=None):
         raise ValueError('Mapped Item must be active and sellable')
     payload={}
     if mapping['sync_price']:
-        prices=snapshot.prices(item.name) if snapshot is not None else frappe.get_all('Item Price',filters={'item_code':item.name,'price_list':config.price_list},fields=['*'])
-        prices=[p for p in prices if p.currency==config.currency and not p.get('customer') and not p.get('supplier')
-            and not p.get('batch_no') and (not p.valid_from or str(p.valid_from)<=today())
-            and (not p.valid_upto or str(p.valid_upto)>=today())]
-        payload['regular_price']=d.choose_price(prices,mapping['sale_uom'],item.stock_uom,mapping['conversion_factor'])
-        if mapping['clear_sale_price']: payload['sale_price']=''
+        try:
+            payload['regular_price']=regular_price(item,mapping,config,snapshot)
+        except ValueError:
+            pass
+        else:
+            if mapping['clear_sale_price']: payload['sale_price']=''
     if mapping['sync_stock']:
         payload['manage_stock']=bool(item.is_stock_item)
         if item.is_stock_item:
@@ -69,6 +82,10 @@ def sync_product(mapping, config=None, client=None, holds=None, context=None):
                 frappe.db.commit()
                 return dict(item_code=mapping['item_code'],status='Stock Held',payload={},stock_blocked=len(blocked),stock_orders=blocked)
             payload=product_payload(effective,config)
+            if not payload and effective.get('sync_price'):
+                log('Product sync',mapping['item_code'],'Skipped',PRICE_SKIPPED,item_link=mapping['name'])
+                frappe.db.commit()
+                return dict(item_code=mapping['item_code'],status='Unchanged',payload={},price_skipped=True)
             if 'regular_price' in payload and not (context is not None and context.get('price_configuration_checked')):
                 check_price_configuration(client,config.currency)
                 if context is not None:context['price_configuration_checked']=True
@@ -92,11 +109,13 @@ def sync_product(mapping, config=None, client=None, holds=None, context=None):
                 if actual!=value:
                     raise ValueError('Woo readback did not confirm '+key)
             message='Verified Woo readback' if changed else 'Already matches ERP'
-            if blocked: message+=' (price only; stock held for orders '+', '.join(blocked)+')'
+            if blocked: message+=' (stock held for orders '+', '.join(blocked)+')'
+            price_skipped = bool(mapping.get('sync_price') and 'regular_price' not in payload)
+            if price_skipped:message+='; '+PRICE_SKIPPED
             log('Product sync',mapping['item_code'],'Success' if changed else 'Skipped',message,payload,item_link=mapping['name'])
             frappe.db.commit()
             return dict(item_code=mapping['item_code'],status='Updated' if changed else 'Unchanged',payload=payload,
-                        stock_blocked=len(blocked),stock_orders=blocked)
+                        stock_blocked=len(blocked),stock_orders=blocked,price_skipped=price_skipped)
         except AwaitingItemApproval as exc:
             return dict(item_code=mapping['item_code'],status='Awaiting Item Approval',message=str(exc),payload={})
         except Exception as exc:
@@ -143,10 +162,13 @@ def preview_product(mapping, config=None, client=None):
         product_url=''
     if not product_url:product_url=config.store_url.rstrip('/')+'/?p='+str(mapping['product_id'])
     blocked=stock_orders(mapping['item_code'],stock_holds()) if mapping.get('sync_stock') else []
+    message = 'Preview only. No records were changed. Sync checks recent orders before publishing stock.'
+    if mapping.get('sync_price') and 'regular_price' not in expected:
+        message += ' ' + PRICE_SKIPPED + '.'
     return dict(item_code=mapping['item_code'],product_url=product_url,current={key:product.get(key) for key in expected},
                 expected=expected,changed_fields=changed_fields(product,expected),stock_blocked=len(blocked),stock_orders=blocked,
                 warehouses=stock_warehouses(config) if mapping.get('sync_stock') else [],
-                message='Preview only. No records were changed. Sync checks recent orders before publishing stock.')
+                message=message)
 
 
 def poll_orders(config=None,client=None):
